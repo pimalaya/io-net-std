@@ -50,6 +50,20 @@ jobs:
       - run: cargo clippy --all-targets ${{ matrix.features }} -- -D warnings
       - run: cargo test ${{ matrix.features }}
 
+  proxy:
+    name: proxy tests (3proxy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: proxy
+      - run: ./tests/proxy.sh
+      - run: cargo test --test proxy -- --ignored
+        env:
+          RUST_LOG: debug
+
   coverage:
     name: coverage -> codecov
     runs-on: ubuntu-latest

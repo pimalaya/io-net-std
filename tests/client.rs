@@ -7,7 +7,7 @@
 
 #![cfg(feature = "rustls-ring")]
 
-use std::{env, fs, io::Write, net::TcpListener, path::PathBuf, sync::Arc, thread};
+use std::{env, fs, io::Write, net::TcpListener, path::PathBuf, process, sync::Arc, thread};
 
 use io_free::buffer::Handle;
 use io_net::{
@@ -22,6 +22,7 @@ use io_net_std::{
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::{
     RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    crypto::ring::default_provider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier,
 };
@@ -43,7 +44,7 @@ impl Drop for Pki {
 }
 
 fn pki(name: &str) -> Pki {
-    let dir = env::temp_dir().join(format!("io-net-std-{name}-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!("io-net-std-{name}-{}", process::id()));
     fs::create_dir_all(&dir).unwrap();
 
     let ca_key = KeyPair::generate().unwrap();
@@ -80,7 +81,7 @@ fn pki(name: &str) -> Pki {
 /// Serves one connection that must present a client certificate the CA
 /// signed, answering `ok` once the handshake completes.
 fn serve(pki: &Pki) -> (u16, thread::JoinHandle<Result<(), String>>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = default_provider().install_default();
 
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&pki.ca).unwrap() {
@@ -137,7 +138,7 @@ fn connect(pki: &Pki, client: bool, port: u16) -> (NetHostStd, Handle) {
         },
     );
 
-    let mut host = NetHostStd::new(std::sync::Arc::new(view));
+    let mut host = NetHostStd::new(Arc::new(view));
     let endpoint = NetEndpoint::Tls {
         host: "localhost".into(),
         port,

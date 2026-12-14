@@ -12,6 +12,14 @@ use io_free::buffer::Handle;
 use io_net::NetError;
 use log::{debug, trace};
 
+#[cfg(not(any(
+    feature = "rustls-aws",
+    feature = "rustls-ring",
+    feature = "native-tls"
+)))]
+use crate::tls::error::TlsError;
+#[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
+use crate::tls::rustls::{client_config, server_config};
 use crate::{
     NetHostStd, NetSettings, settings,
     socket::{NetRawSocket, NetSocket, socket_timeout},
@@ -71,11 +79,7 @@ impl NetHostStd {
         let deadlines = self.deadlines(self.streams[i].profile);
         let timeout = deadlines.handshake().map(socket_timeout);
 
-        let Some(accept) = &mut self.accept else {
-            let err = "No server certificate to accept TLS with";
-            let err = io::Error::new(io::ErrorKind::Unsupported, err);
-            return Err(NetError::failed(err));
-        };
+        let accept = net_acceptor(&mut self.accept)?;
 
         let stream = &mut self.streams[i];
 
@@ -105,7 +109,7 @@ impl NetSettings {
             return Ok(config.clone());
         }
 
-        let config = crate::tls::rustls::client_config(&self.tls, &alpn);
+        let config = client_config(&self.tls, &alpn);
         let config = Arc::new(config.map_err(NetError::failed)?);
         self.rustls.insert(alpn, config.clone());
 
@@ -138,7 +142,7 @@ impl NetAccept {
             return Ok(config.clone());
         }
 
-        let config = crate::tls::rustls::server_config(&self.tls, alpn);
+        let config = server_config(&self.tls, alpn);
         let config = Arc::new(config.map_err(NetError::failed)?);
         self.rustls.insert(alpn.to_vec(), config.clone());
 
@@ -362,45 +366,104 @@ fn not_plain_tcp() -> NetError {
     NetError::failed(io::Error::new(io::ErrorKind::InvalidInput, err))
 }
 
+/// What accepts TLS on a stream: the server certificate of the view, an
+/// accept refused as `Unsupported` without one.
+fn net_acceptor(accept: &mut Option<NetAccept>) -> Result<&mut NetAccept, NetError> {
+    accept.as_mut().ok_or_else(|| {
+        let err = "No server certificate to accept TLS with";
+        NetError::failed(io::Error::new(io::ErrorKind::Unsupported, err))
+    })
+}
+
 /// The refusal of a handshake when no TLS provider is compiled in.
 #[cfg(not(feature = "rustls-aws"))]
 #[cfg(not(feature = "rustls-ring"))]
 #[cfg(not(feature = "native-tls"))]
 fn missing_provider() -> NetError {
     let features = "`rustls-aws`, `rustls-ring` or `native-tls`";
-    NetError::failed(crate::tls::error::TlsError::MissingFeature(features))
+    NetError::failed(TlsError::MissingFeature(features))
 }
 
-#[cfg(all(test, feature = "rustls-ring"))]
+#[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::io;
 
-    use io_net::connect::NetProfile;
+    use io_net::NetError;
 
-    use crate::{NetHostStd, settings, view::NetView};
+    use crate::secure::net_acceptor;
 
-    /// Two handshakes of one profile offering the same ALPN list share one
-    /// rustls configuration; another list or another host takes its own.
+    /// A view without a server certificate refuses an accept before any
+    /// byte, as unsupported.
     #[test]
-    fn the_handshakes_of_a_profile_share_one_rustls_configuration() {
-        let profile = NetProfile::default();
-        let view = Arc::new(NetView::default());
-        let mut host = NetHostStd::new(view.clone());
+    fn an_accept_without_a_certificate_is_refused() {
+        let mut accept = None;
+        let refused = net_acceptor(&mut accept);
 
-        let settings_of = |host: &mut NetHostStd, alpn: &str| {
-            let settings = settings(&mut host.profiles, profile).unwrap();
-            settings.rustls_config(vec![alpn.into()]).unwrap()
+        let Err(NetError::Failed(err)) = refused else {
+            panic!("expected a refusal, got {refused:?}");
         };
+        let kind = err.downcast_ref::<io::Error>().map(io::Error::kind);
+        assert_eq!(kind, Some(io::ErrorKind::Unsupported));
+    }
 
-        let first = settings_of(&mut host, "imap");
-        let next = settings_of(&mut host, "imap");
-        let other = settings_of(&mut host, "smtp");
-        assert!(Arc::ptr_eq(&first, &next));
-        assert!(!Arc::ptr_eq(&first, &other));
-        assert_eq!(other.alpn_protocols, [b"smtp".to_vec()]);
+    /// A build with no TLS feature fails a handshake naming the features
+    /// that would bring a provider.
+    #[cfg(not(any(
+        feature = "rustls-aws",
+        feature = "rustls-ring",
+        feature = "native-tls"
+    )))]
+    #[test]
+    fn a_missing_provider_names_the_features() {
+        use std::error::Error;
 
-        let mut host = NetHostStd::new(view.clone());
-        let reset = settings_of(&mut host, "imap");
-        assert!(!Arc::ptr_eq(&first, &reset));
+        use crate::secure::missing_provider;
+
+        let err = missing_provider();
+        let mut message = err.to_string();
+        let mut source = err.source();
+
+        while let Some(cause) = source {
+            message.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+
+        assert!(message.contains("`rustls-aws`"), "{message}");
+        assert!(message.contains("`rustls-ring`"), "{message}");
+        assert!(message.contains("`native-tls`"), "{message}");
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    mod rustls {
+        use std::sync::Arc;
+
+        use io_net::connect::NetProfile;
+
+        use crate::{NetHostStd, settings, view::NetView};
+
+        /// Two handshakes of one profile offering the same ALPN list share one
+        /// rustls configuration; another list or another host takes its own.
+        #[test]
+        fn the_handshakes_of_a_profile_share_one_rustls_configuration() {
+            let profile = NetProfile::default();
+            let view = Arc::new(NetView::default());
+            let mut host = NetHostStd::new(view.clone());
+
+            let settings_of = |host: &mut NetHostStd, alpn: &str| {
+                let settings = settings(&mut host.profiles, profile).unwrap();
+                settings.rustls_config(vec![alpn.into()]).unwrap()
+            };
+
+            let first = settings_of(&mut host, "imap");
+            let next = settings_of(&mut host, "imap");
+            let other = settings_of(&mut host, "smtp");
+            assert!(Arc::ptr_eq(&first, &next));
+            assert!(!Arc::ptr_eq(&first, &other));
+            assert_eq!(other.alpn_protocols, [b"smtp".to_vec()]);
+
+            let mut host = NetHostStd::new(view.clone());
+            let reset = settings_of(&mut host, "imap");
+            assert!(!Arc::ptr_eq(&first, &reset));
+        }
     }
 }

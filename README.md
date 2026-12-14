@@ -7,11 +7,11 @@ A protocol written on [io-net](https://github.com/pimalaya/io-net) opens no sock
 ```rust,ignore
 use std::sync::Arc;
 
-use io_free::{io::Io, run::Run};
+use io_free::{app, io::Io, run::Run};
 use io_net::{NetAsk, NetError, NetIo, connect::{NetEndpoint, NetProfile}};
 use io_net_std::view::NetView;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
 }

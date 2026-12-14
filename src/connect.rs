@@ -274,3 +274,704 @@ fn unknown_profile(profile: NetProfile) -> NetError {
     let err = format!("Unknown network profile {}", profile.0);
     NetError::failed(io::Error::new(io::ErrorKind::NotFound, err))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, error::Error, future::Future, pin::pin};
+
+    use io_env::{EnvGet, EnvGetError};
+    use io_free::{
+        buffer::{Handle, ReadBuffers},
+        io::Io,
+        pump::{Answer, Pump, PumpState},
+        vocab,
+        vocab::Yields,
+    };
+    use io_net::{
+        NetAnswer, NetAsk, NetClose, NetError, NetWrite, NetYield,
+        connect::{NetConnectTo, NetEndpoint, NetOpen, NetProfile},
+        net_group,
+        tls::NetTlsUpgrade,
+    };
+    use secrecy::SecretString;
+
+    use crate::{
+        connect::net_connect,
+        proxy::{NetProxy, NetProxyCredentials, NetProxyError, NetProxyServer},
+        view::{NetProfileView, NetView},
+    };
+
+    vocab! {
+        Hand, HandYield, HandOutput {
+            Net(group net_group),
+            Env(EnvGet),
+        }
+    }
+
+    /// The value of a variable answered as set to a value that is not valid
+    /// Unicode: no real value holds a NUL.
+    const NOT_UNICODE: &str = "\0";
+
+    /// The SOCKS5 server picking no authentication.
+    const SOCKS5_NO_AUTH: &[u8] = &[5, 0];
+
+    /// The SOCKS5 server picking username and password.
+    const SOCKS5_USER_PASS: &[u8] = &[5, 2];
+
+    /// The SOCKS5 server accepting the credentials.
+    const SOCKS5_AUTH_OK: &[u8] = &[1, 0];
+
+    /// The SOCKS5 server granting the tunnel, bound to 0.0.0.0:0.
+    const SOCKS5_GRANTED: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+
+    /// The HTTP proxy granting the tunnel.
+    const HTTP_GRANTED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
+
+    /// What the test answers each request with, and what it was asked:
+    /// the bytes of each read in turn, the environment's variables.
+    struct Answers {
+        reads: VecDeque<&'static [u8]>,
+        env: Vec<(&'static str, &'static str)>,
+        next: u32,
+        seen: Vec<String>,
+        written: Vec<Vec<u8>>,
+        asked: Vec<String>,
+    }
+
+    impl Answers {
+        fn new(reads: Vec<&'static [u8]>, env: Vec<(&'static str, &'static str)>) -> Self {
+            Self {
+                reads: reads.into(),
+                env,
+                next: 0,
+                seen: Vec::new(),
+                written: Vec::new(),
+                asked: Vec::new(),
+            }
+        }
+
+        /// Runs `coroutine` to its end, answering each of its requests.
+        fn drive<T>(&mut self, coroutine: impl Future<Output = T>) -> T {
+            let coroutine = pin!(coroutine);
+            let mut pump = Pump::<Hand, _, _>::new(coroutine, ReadBuffers::new(1024, 1024));
+
+            loop {
+                match pump.resume() {
+                    PumpState::Yielded { request, answer } => self.answer(request, answer),
+                    PumpState::Complete(output) => break output,
+                }
+            }
+        }
+
+        fn answer(&mut self, ask: HandYield, mut answer: Answer<'_, Hand, ReadBuffers>) {
+            let ask = match ask {
+                HandYield::Net(ask) => ask,
+                HandYield::Env(name) => {
+                    let value = self.env.iter().find(|(key, _)| *key == name);
+
+                    let value = match value {
+                        Some((_, value)) if *value == NOT_UNICODE => Err(EnvGetError::NotUnicode),
+                        value => Ok(value.map(|(_, value)| String::from(*value))),
+                    };
+
+                    self.asked.push(name);
+                    return answer.reply(<Hand as Yields<EnvGet>>::reply(value));
+                }
+            };
+
+            match ask {
+                NetYield::Open(to) => {
+                    self.next += 1;
+                    self.seen.push(format!("open {}", name(&to.endpoint)));
+                    answer.reply(<Hand as Yields<NetOpen>>::reply(Ok(Handle(self.next))));
+                }
+                NetYield::Write(params) => {
+                    self.seen.push(format!("write {}", params.handle.0));
+                    self.written.push(params.bytes);
+                    answer.reply(<Hand as Yields<NetWrite>>::reply(Ok(())));
+                }
+                NetYield::Read(params) => {
+                    let handle = params.handle;
+                    self.seen.push(format!("read {}", handle.0));
+                    let bytes = self.reads.pop_front().expect("peer silent");
+                    let spare = answer.spare(handle).unwrap();
+                    spare[..bytes.len()].copy_from_slice(bytes);
+                    answer.filled(handle, bytes.len());
+                }
+                NetYield::TlsUpgrade(params) => {
+                    let upgrade = format!("upgrade {} {}", params.handle.0, params.host);
+                    self.seen.push(format!("{upgrade} {:?}", params.alpn));
+                    answer.reply(<Hand as Yields<NetTlsUpgrade>>::reply(Ok(())));
+                }
+                NetYield::Close(handle) => {
+                    self.seen.push(format!("close {}", handle.0));
+                    answer.reply(<Hand as Yields<NetClose>>::reply(Ok(())));
+                }
+                _ => panic!("a request no connect asks"),
+            }
+        }
+    }
+
+    fn name(endpoint: &NetEndpoint) -> String {
+        match endpoint {
+            NetEndpoint::Tcp { host, port } => format!("{host}:{port}"),
+            NetEndpoint::Tls { host, port, .. } => format!("tls {host}:{port}"),
+            NetEndpoint::Unix(path) => format!("unix {path}"),
+        }
+    }
+
+    /// A view whose profile 0 goes through `proxy`.
+    fn view(proxy: NetProxy) -> NetView {
+        let mut view = NetView::default();
+        let profile = NetProfileView {
+            proxy,
+            ..Default::default()
+        };
+
+        view.profiles.insert(NetProfile::default(), profile);
+        view
+    }
+
+    /// A SOCKS5 proxy at `proxy.test:1080`.
+    fn socks5(credentials: Option<NetProxyCredentials>) -> NetProxy {
+        NetProxy::Socks5(NetProxyServer {
+            host: String::from("proxy.test"),
+            port: 1080,
+            credentials,
+        })
+    }
+
+    /// An HTTP `CONNECT` proxy at `proxy.test:3128`.
+    fn http(credentials: Option<NetProxyCredentials>) -> NetProxy {
+        NetProxy::Http(NetProxyServer {
+            host: String::from("proxy.test"),
+            port: 3128,
+            credentials,
+        })
+    }
+
+    fn alice() -> NetProxyCredentials {
+        NetProxyCredentials {
+            user: String::from("alice"),
+            pass: SecretString::from("secret"),
+        }
+    }
+
+    fn imap() -> NetEndpoint {
+        NetEndpoint::Tcp {
+            host: String::from("imap.example.org"),
+            port: 143,
+        }
+    }
+
+    /// An IMAP target over implicit TLS.
+    fn imaps() -> NetEndpoint {
+        NetEndpoint::Tls {
+            host: String::from("imap.example.org"),
+            port: 993,
+            alpn: vec![String::from("imap")],
+        }
+    }
+
+    /// An HTTPS endpoint, its ALPN offering HTTP/1.1.
+    fn https() -> NetEndpoint {
+        NetEndpoint::Tls {
+            host: String::from("dav.example.org"),
+            port: 443,
+            alpn: vec![String::from("http/1.1")],
+        }
+    }
+
+    /// The connection to `endpoint` under profile 0.
+    fn to(endpoint: NetEndpoint) -> NetConnectTo {
+        NetConnectTo {
+            endpoint,
+            profile: NetProfile::default(),
+        }
+    }
+
+    /// Connects to `endpoint` as `view` says, answered by `answers`.
+    fn connect(
+        answers: &mut Answers,
+        view: &NetView,
+        endpoint: NetEndpoint,
+    ) -> Result<Handle, NetError> {
+        answers.drive(net_connect(Io::<Hand>::new(), view, to(endpoint)))
+    }
+
+    /// Connects to `endpoint`, then reads what the target sent first.
+    async fn greeting(
+        io: Io<Hand>,
+        view: &NetView,
+        endpoint: NetEndpoint,
+    ) -> Result<Vec<u8>, NetError> {
+        let handle = net_connect(io, view, to(endpoint)).await?;
+
+        io.read_until(handle, |mut view| {
+            let line = view.data().to_vec();
+            view.consume(line.len());
+            Some(line)
+        })
+        .await
+    }
+
+    /// The message of `err` followed by those of its sources, each after a
+    /// colon.
+    fn chain(err: &dyn Error) -> String {
+        let mut shown = err.to_string();
+        let mut source = err.source();
+
+        while let Some(err) = source {
+            shown.push_str(": ");
+            shown.push_str(&err.to_string());
+            source = err.source();
+        }
+
+        shown
+    }
+
+    /// The connect of `endpoint` under the system's proxy and `env`: what
+    /// was opened, the variables asked, and the error if it failed.
+    fn system(
+        endpoint: NetEndpoint,
+        reads: Vec<&'static [u8]>,
+        env: Vec<(&'static str, &'static str)>,
+    ) -> (Vec<String>, Vec<String>, Option<String>) {
+        let mut answers = Answers::new(reads, env);
+        let connected = connect(&mut answers, &view(NetProxy::System), endpoint);
+        let err = connected.err().map(|err| chain(&err));
+        (answers.seen, answers.asked, err)
+    }
+
+    #[test]
+    fn without_proxy_the_endpoint_itself_is_opened() {
+        let env = vec![("ALL_PROXY", "socks5://proxy.test")];
+        let mut answers = Answers::new(Vec::new(), env);
+
+        connect(&mut answers, &view(NetProxy::None), imap()).unwrap();
+
+        assert_eq!(answers.seen, ["open imap.example.org:143"]);
+        assert!(answers.asked.is_empty());
+    }
+
+    /// The proxy is opened, asked the target by name, and the target's
+    /// first bytes, come with the proxy's reply, reach the session.
+    #[test]
+    fn a_socks5_proxy_tunnels_to_the_target() {
+        let reads = vec![SOCKS5_NO_AUTH, b"\x05\x00\x00\x01\0\0\0\0\0\0* OK\r\n"];
+        let mut answers = Answers::new(reads, Vec::new());
+        let view = view(socks5(None));
+
+        let greeting = answers.drive(greeting(Io::new(), &view, imap()));
+
+        assert_eq!(greeting.unwrap(), b"* OK\r\n");
+        assert_eq!(
+            answers.seen,
+            [
+                "open proxy.test:1080",
+                "write 1",
+                "read 1",
+                "write 1",
+                "read 1"
+            ],
+        );
+
+        let mut request = vec![5, 1, 0, 3, 16];
+        request.extend_from_slice(b"imap.example.org");
+        request.extend_from_slice(&143u16.to_be_bytes());
+        assert_eq!(answers.written, [vec![5, 1, 0], request]);
+    }
+
+    #[test]
+    fn a_socks5_proxy_asking_credentials_gets_them() {
+        let reads = vec![SOCKS5_USER_PASS, SOCKS5_AUTH_OK, SOCKS5_GRANTED];
+        let mut answers = Answers::new(reads, Vec::new());
+
+        connect(&mut answers, &view(socks5(Some(alice()))), imap()).unwrap();
+
+        assert_eq!(answers.written[0], [5, 2, 0, 2]);
+        assert_eq!(answers.written[1], b"\x01\x05alice\x06secret");
+    }
+
+    /// The tunnel ends at the target's TLS, verified against its name and
+    /// offering its ALPN, on the stream opened to the proxy.
+    #[test]
+    fn an_implicit_tls_endpoint_is_upgraded_past_the_tunnel() {
+        let reads = vec![SOCKS5_NO_AUTH, SOCKS5_GRANTED];
+        let mut answers = Answers::new(reads, Vec::new());
+
+        connect(&mut answers, &view(socks5(None)), imaps()).unwrap();
+
+        assert_eq!(
+            answers.seen.last().unwrap(),
+            "upgrade 1 imap.example.org [\"imap\"]",
+        );
+        assert_eq!(answers.seen[0], "open proxy.test:1080");
+    }
+
+    /// A refused handshake closes the stream to the proxy and fails the
+    /// connect, naming the target.
+    #[test]
+    fn a_failed_handshake_closes_the_proxy_stream() {
+        let mut answers = Answers::new(vec![&[5, 0xff]], Vec::new());
+
+        let err = connect(&mut answers, &view(socks5(None)), imap()).unwrap_err();
+
+        assert_eq!(answers.seen.last().unwrap(), "close 1");
+        assert_eq!(
+            chain(&err),
+            "Network request failed: SOCKS5 handshake to imap.example.org:143 failed: \
+             SOCKS5 connect failed: proxy rejected all offered authentication methods",
+        );
+    }
+
+    #[test]
+    fn the_system_proxy_is_read_through_env_get() {
+        let reads = vec![SOCKS5_NO_AUTH, SOCKS5_GRANTED];
+        let env = vec![("ALL_PROXY", "socks5h://proxy.test:1080")];
+        let mut answers = Answers::new(reads, env);
+
+        connect(&mut answers, &view(NetProxy::System), imap()).unwrap();
+
+        assert_eq!(answers.seen[0], "open proxy.test:1080");
+        assert_eq!(
+            answers.asked,
+            ["no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY"],
+        );
+    }
+
+    #[test]
+    fn no_proxy_sends_its_hosts_direct_before_any_proxy_is_read() {
+        let env = vec![
+            ("NO_PROXY", "localdomain, example.org"),
+            ("all_proxy", "socks5://proxy.test"),
+        ];
+        let mut answers = Answers::new(Vec::new(), env);
+
+        connect(&mut answers, &view(NetProxy::System), imap()).unwrap();
+
+        assert_eq!(answers.seen, ["open imap.example.org:143"]);
+        assert_eq!(answers.asked, ["no_proxy", "NO_PROXY"]);
+    }
+
+    /// The proxy is opened, asked the tunnel in authority form, and the
+    /// target's first bytes, come with the proxy's answer, reach the
+    /// session.
+    #[test]
+    fn an_http_proxy_tunnels_to_the_target() {
+        let reads: Vec<&[u8]> = vec![b"HTTP/1.1 200 Connection established\r\n\r\n* OK\r\n"];
+        let mut answers = Answers::new(reads, Vec::new());
+        let view = view(http(None));
+
+        let greeting = answers.drive(greeting(Io::new(), &view, imap()));
+
+        assert_eq!(greeting.unwrap(), b"* OK\r\n");
+        assert_eq!(answers.seen, ["open proxy.test:3128", "write 1", "read 1"]);
+        assert_eq!(
+            answers.written,
+            [b"CONNECT imap.example.org:143 HTTP/1.1\r\nHost: imap.example.org:143\r\n\r\n"],
+        );
+    }
+
+    #[test]
+    fn an_http_proxy_gets_its_credentials_as_basic() {
+        let mut answers = Answers::new(vec![HTTP_GRANTED], Vec::new());
+
+        connect(&mut answers, &view(http(Some(alice()))), imap()).unwrap();
+
+        let request = String::from_utf8(answers.written[0].clone()).unwrap();
+        assert!(
+            request.contains("\r\nProxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n"),
+            "{request}",
+        );
+    }
+
+    /// The tunnel ends at the target's TLS, verified against its name and
+    /// offering its ALPN, on the stream opened to the proxy.
+    #[test]
+    fn an_implicit_tls_endpoint_is_upgraded_past_the_http_tunnel() {
+        let mut answers = Answers::new(vec![HTTP_GRANTED], Vec::new());
+
+        connect(&mut answers, &view(http(None)), imaps()).unwrap();
+
+        assert_eq!(
+            answers.seen,
+            [
+                "open proxy.test:3128",
+                "write 1",
+                "read 1",
+                "upgrade 1 imap.example.org [\"imap\"]",
+            ],
+        );
+    }
+
+    /// A tunnel refused closes the stream to the proxy and fails the
+    /// connect, naming the target and the status.
+    #[test]
+    fn a_refused_http_tunnel_closes_the_proxy_stream() {
+        let refused: &[u8] =
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n";
+        let mut answers = Answers::new(vec![refused], Vec::new());
+
+        let err = connect(&mut answers, &view(http(None)), imap()).unwrap_err();
+
+        assert_eq!(answers.seen.last().unwrap(), "close 1");
+        assert_eq!(
+            chain(&err),
+            "Network request failed: HTTP proxy tunnel to imap.example.org:143 failed: \
+             HTTP CONNECT failed: proxy refused the tunnel with status 407",
+        );
+    }
+
+    /// Credentials Basic cannot carry fail before the proxy is opened.
+    #[test]
+    fn an_http_username_holding_a_colon_fails_before_anything_is_opened() {
+        let credentials = NetProxyCredentials {
+            user: String::from("al:ice"),
+            pass: SecretString::from("secret"),
+        };
+        let mut answers = Answers::new(Vec::new(), Vec::new());
+
+        let err = connect(&mut answers, &view(http(Some(credentials))), imap()).unwrap_err();
+
+        assert!(answers.seen.is_empty());
+        let source = err.source().unwrap().downcast_ref::<NetProxyError>();
+        assert!(matches!(source, Some(NetProxyError::HttpCredentials(_))));
+    }
+
+    /// Every target reads `all_proxy` and `ALL_PROXY` before `https_proxy`
+    /// and `HTTPS_PROXY`, whatever its protocol.
+    #[test]
+    fn every_target_reads_all_proxy_before_https_proxy() {
+        for endpoint in [imap(), imaps(), https()] {
+            let env = vec![
+                ("HTTPS_PROXY", "http://proxy.test:3128"),
+                ("all_proxy", "socks5://socks.test"),
+            ];
+            let reads = vec![SOCKS5_NO_AUTH, SOCKS5_GRANTED];
+            let (seen, asked, err) = system(endpoint, reads, env);
+
+            assert_eq!(err, None);
+            assert_eq!(seen[0], "open socks.test:1080");
+            assert_eq!(asked, ["no_proxy", "NO_PROXY", "all_proxy"]);
+        }
+    }
+
+    /// `https_proxy` names the proxy of every target, not of HTTPS alone.
+    #[test]
+    fn https_proxy_serves_every_target() {
+        for endpoint in [imap(), imaps(), https()] {
+            let env = vec![("https_proxy", "http://proxy.test:3128")];
+            let (seen, asked, err) = system(endpoint, vec![HTTP_GRANTED], env);
+
+            assert_eq!(err, None);
+            assert_eq!(seen[0], "open proxy.test:3128");
+            assert_eq!(
+                asked,
+                [
+                    "no_proxy",
+                    "NO_PROXY",
+                    "all_proxy",
+                    "ALL_PROXY",
+                    "https_proxy"
+                ],
+            );
+        }
+    }
+
+    /// A value that is not valid Unicode fails naming its variable, rather
+    /// than reading as unset and trying the next one.
+    #[test]
+    fn a_proxy_variable_not_unicode_fails() {
+        let env = vec![
+            ("all_proxy", NOT_UNICODE),
+            ("https_proxy", "http://proxy.test:3128"),
+        ];
+        let (seen, asked, err) = system(imap(), Vec::new(), env);
+
+        assert!(seen.is_empty());
+        assert_eq!(asked, ["no_proxy", "NO_PROXY", "all_proxy"]);
+        assert_eq!(
+            err.as_deref(),
+            Some("Network request failed: Invalid all_proxy: Value is not UTF-8"),
+        );
+    }
+
+    /// A `no_proxy` that is not valid Unicode reads as unset, as `NO_PROXY`
+    /// is read next.
+    #[test]
+    fn a_no_proxy_not_unicode_reads_as_unset() {
+        let env = vec![("no_proxy", NOT_UNICODE), ("NO_PROXY", "example.org")];
+        let (seen, asked, err) = system(imap(), Vec::new(), env);
+
+        assert_eq!(err, None);
+        assert_eq!(seen, ["open imap.example.org:143"]);
+        assert_eq!(asked, ["no_proxy", "NO_PROXY"]);
+    }
+
+    /// The first variable set is the only one read: a malformed one fails
+    /// the connect, naming the variable as spelled, never going direct nor
+    /// through the next one, and showing no credentials.
+    #[test]
+    fn a_malformed_proxy_variable_fails_naming_it() {
+        let cases: [(&[(&'static str, &'static str)], &str); 10] = [
+            (
+                &[
+                    ("all_proxy", "htp://proxy.corp:3128"),
+                    ("https_proxy", "http://proxy.corp:3128"),
+                ],
+                "Invalid all_proxy: Unsupported proxy scheme `htp` in htp://proxy.corp:3128",
+            ),
+            (
+                &[("https_proxy", "https://alice:hunter2@proxy.corp:3128")],
+                "Invalid https_proxy: Proxy url https://proxy.corp:3128 asks for TLS to the \
+                 proxy, which is not supported: a proxy speaking plain HTTP is named `http://`",
+            ),
+            (
+                &[("https_proxy", "sock5://proxy.corp")],
+                "Invalid https_proxy: Unsupported proxy scheme `sock5` in sock5://proxy.corp",
+            ),
+            (
+                &[("https_proxy", "alice:hunter2@proxy.corp:3128")],
+                "Invalid https_proxy: Proxy url without a `scheme://`",
+            ),
+            (
+                &[("all_proxy", "http://alice:hunter2@proxy.corp:99999")],
+                "Invalid all_proxy: Proxy url http://proxy.corp has an invalid port",
+            ),
+            (
+                &[("https_proxy", "https://proxy corp:3128")],
+                "Invalid https_proxy: Proxy url https: has no valid host",
+            ),
+            (
+                &[("all_proxy", "socks5://alice@proxy.corp:1080")],
+                "Invalid all_proxy: Proxy url socks5://proxy.corp:1080 has invalid SOCKS5 \
+                 credentials: SOCKS5 password empty (min 1 byte)",
+            ),
+            (
+                &[("https_proxy", "http://al%FFice:hunter2@proxy.corp")],
+                "Invalid https_proxy: Proxy url http://proxy.corp has a username that is not \
+                 UTF-8",
+            ),
+            (
+                &[("HTTPS_PROXY", "socks5://alice:hunt%FFer2@proxy.corp")],
+                "Invalid HTTPS_PROXY: Proxy url socks5://proxy.corp has a password that is not \
+                 UTF-8",
+            ),
+            (
+                &[
+                    ("all_proxy", "sock5://proxy.corp"),
+                    ("ALL_PROXY", "socks5://proxy.corp"),
+                ],
+                "Invalid all_proxy: Unsupported proxy scheme `sock5` in sock5://proxy.corp",
+            ),
+        ];
+
+        for (env, expected) in cases {
+            let (seen, _, err) = system(imap(), Vec::new(), env.to_vec());
+            let err = err.unwrap();
+
+            assert!(seen.is_empty(), "{seen:?}");
+            assert_eq!(err, format!("Network request failed: {expected}"));
+            assert!(!err.contains("hunter2"), "{err}");
+            assert!(!err.contains("alice"), "{err}");
+        }
+    }
+
+    /// An empty variable is unset: the next one is read.
+    #[test]
+    fn an_empty_proxy_variable_reads_as_unset() {
+        let env = vec![("all_proxy", ""), ("https_proxy", "http://proxy.test:3128")];
+        let (seen, _, err) = system(imap(), vec![HTTP_GRANTED], env);
+        assert_eq!(err, None);
+        assert_eq!(seen[0], "open proxy.test:3128");
+
+        let env = vec![("all_proxy", ""), ("ALL_PROXY", "socks5://socks.test")];
+        let reads = vec![SOCKS5_NO_AUTH, SOCKS5_GRANTED];
+        let (seen, _, err) = system(imap(), reads, env);
+        assert_eq!(err, None);
+        assert_eq!(seen[0], "open socks.test:1080");
+
+        let env = vec![("all_proxy", ""), ("HTTPS_PROXY", "")];
+        let (seen, asked, err) = system(imap(), Vec::new(), env);
+        assert_eq!(err, None);
+        assert_eq!(seen, ["open imap.example.org:143"]);
+        assert_eq!(asked.len(), 6);
+    }
+
+    /// Once a variable names a proxy, the ones after it are never read.
+    #[test]
+    fn only_the_first_proxy_variable_set_is_read() {
+        let env = vec![
+            ("all_proxy", "socks5://socks.test"),
+            ("https_proxy", "htp://alice:hunter2@proxy.corp:3128"),
+        ];
+        let reads = vec![SOCKS5_NO_AUTH, SOCKS5_GRANTED];
+        let (seen, asked, err) = system(imap(), reads, env);
+
+        assert_eq!(err, None);
+        assert_eq!(seen[0], "open socks.test:1080");
+        assert_eq!(asked, ["no_proxy", "NO_PROXY", "all_proxy"]);
+    }
+
+    /// Loopback is `localhost`, names under it, `127.0.0.1` and `::1`, as
+    /// spelled: they read no variable. The rest of 127/8 goes through the
+    /// proxy.
+    #[test]
+    fn loopback_is_the_names_and_two_literals() {
+        for host in ["localhost", "dev.localhost", "127.0.0.1", "::1", "[::1]"] {
+            let endpoint = NetEndpoint::Tcp {
+                host: String::from(host),
+                port: 143,
+            };
+            let env = vec![("all_proxy", "socks5://socks.test")];
+            let (seen, asked, err) = system(endpoint, Vec::new(), env);
+
+            assert_eq!(err, None);
+            assert_eq!(seen, [format!("open {host}:143")]);
+            assert!(asked.is_empty(), "{host}: {asked:?}");
+        }
+
+        let endpoint = NetEndpoint::Tcp {
+            host: String::from("127.1.2.3"),
+            port: 143,
+        };
+        let env = vec![("all_proxy", "socks5://socks.test")];
+        let reads = vec![SOCKS5_NO_AUTH, SOCKS5_GRANTED];
+        let (seen, _, err) = system(endpoint, reads, env);
+
+        assert_eq!(err, None);
+        assert_eq!(seen[0], "open socks.test:1080");
+    }
+
+    #[test]
+    fn a_unix_socket_never_goes_through_the_proxy() {
+        let mut answers = Answers::new(Vec::new(), Vec::new());
+
+        let endpoint = NetEndpoint::Unix(String::from("/run/imap.sock"));
+        connect(&mut answers, &view(socks5(None)), endpoint).unwrap();
+
+        assert_eq!(answers.seen, ["open unix /run/imap.sock"]);
+    }
+
+    #[test]
+    fn a_profile_the_view_lacks_fails_before_anything_is_asked() {
+        let mut answers = Answers::new(Vec::new(), Vec::new());
+        let view = view(NetProxy::System);
+        let to = NetConnectTo {
+            endpoint: imap(),
+            profile: NetProfile(7),
+        };
+
+        let err = answers
+            .drive(net_connect(Io::<Hand>::new(), &view, to))
+            .unwrap_err();
+
+        assert!(answers.seen.is_empty());
+        assert!(answers.asked.is_empty());
+        assert_eq!(
+            chain(&err),
+            "Network request failed: Unknown network profile 7"
+        );
+    }
+}

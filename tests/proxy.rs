@@ -2,7 +2,10 @@
 //!
 //! The net module through real SOCKS5 and HTTP `CONNECT` proxies, spawned in
 //! Docker by tests/proxy.sh: each test reads the banner of a target only
-//! the proxy can resolve.
+//! the proxy can resolve. The catalogue names the real env module; the two
+//! system-proxy tests answer the environment from the configuration until
+//! the owner rules how they set the process's (question Q4 of the
+//! two-level-tests change).
 //!
 //! ```sh
 //! ./tests/proxy.sh up
@@ -12,7 +15,9 @@
 
 use std::{collections::BTreeMap, error::Error, sync::Arc, time::Duration};
 
-use io_free::{io::Io, run::Run};
+mod env_std;
+
+use io_free::{app, io::Io, run::Run};
 use io_http::rfc9112::connect::Http11ConnectError;
 use io_net::{
     NetAsk, NetError, NetIo,
@@ -61,9 +66,20 @@ mod env_map {
     pub type Slot = EnvSlot;
 }
 
-io_free::app! {
+app! {
     net: io_net_std;
-    env: crate::env_map;
+    env: env_std;
+}
+
+/// The catalogue of the system-proxy tests, its environment answered from
+/// the configuration.
+mod system {
+    use io_free::app;
+
+    app! {
+        net: io_net_std;
+        env: crate::env_map;
+    }
 }
 
 const PROXY_HOST: &str = "127.0.0.1";
@@ -207,7 +223,7 @@ fn wrong_credentials_are_rejected() {
 fn the_system_proxy_carries_its_credentials() {
     let url = format!("socks5h://test:secret@{PROXY_HOST}:{PROXY_AUTH_PORT}");
     let config = config(NetProxy::System, &[("all_proxy", &url)]);
-    let banner = App::new(&config).run(banner).unwrap();
+    let banner = system::App::new(&config).run(banner).unwrap();
     assert_eq!(banner, BANNER);
 }
 
@@ -253,6 +269,6 @@ fn wrong_http_credentials_are_rejected() {
 fn the_system_http_proxy_carries_its_credentials() {
     let url = format!("http://test:secret@{PROXY_HOST}:{HTTP_AUTH_PORT}");
     let config = config(NetProxy::System, &[("ALL_PROXY", &url)]);
-    let banner = App::new(&config).run(banner).unwrap();
+    let banner = system::App::new(&config).run(banner).unwrap();
     assert_eq!(banner, BANNER);
 }

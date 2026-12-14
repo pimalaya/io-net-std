@@ -15,6 +15,12 @@ pub mod native_tls;
 #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
 pub mod rustls;
 
+#[cfg(any(
+    feature = "rustls-aws",
+    feature = "rustls-ring",
+    feature = "native-tls"
+))]
+use std::fs;
 use std::path::PathBuf;
 
 #[cfg(any(
@@ -131,7 +137,7 @@ pub fn tls_provider(provider: Option<&TlsProvider>) -> Result<TlsProvider, TlsEr
     feature = "native-tls"
 ))]
 fn read(path: &PathBuf) -> Result<Vec<u8>, TlsError> {
-    std::fs::read(path).map_err(|source| TlsError::Read {
+    fs::read(path).map_err(|source| TlsError::Read {
         path: path.clone(),
         source,
     })

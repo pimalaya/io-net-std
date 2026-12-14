@@ -80,13 +80,7 @@ impl NetSocket {
 
     /// Gives the socket the read timeout `wait` asks, when it changes.
     pub(crate) fn wait_read(&mut self, wait: NetSocketWait) -> io::Result<()> {
-        let timeout = match wait {
-            NetSocketWait::Never => return Ok(()),
-            NetSocketWait::Forever => None,
-            NetSocketWait::Until { timeout, .. } => Some(timeout),
-        };
-
-        if self.read_timeout != timeout {
+        if let Some(timeout) = net_timeout_change(self.read_timeout, wait) {
             match &self.raw {
                 NetRawSocket::Tcp(tcp) => tcp.set_read_timeout(timeout)?,
                 NetRawSocket::Unix(unix) => unix.set_read_timeout(timeout)?,
@@ -100,13 +94,7 @@ impl NetSocket {
 
     /// Gives the socket the write timeout `wait` asks, when it changes.
     pub(crate) fn wait_write(&mut self, wait: NetSocketWait) -> io::Result<()> {
-        let timeout = match wait {
-            NetSocketWait::Never => return Ok(()),
-            NetSocketWait::Forever => None,
-            NetSocketWait::Until { timeout, .. } => Some(timeout),
-        };
-
-        if self.write_timeout != timeout {
+        if let Some(timeout) = net_timeout_change(self.write_timeout, wait) {
             match &self.raw {
                 NetRawSocket::Tcp(tcp) => tcp.set_write_timeout(timeout)?,
                 NetRawSocket::Unix(unix) => unix.set_write_timeout(timeout)?,
@@ -253,6 +241,22 @@ impl NetSocketWait {
     }
 }
 
+/// The timeout to give a socket carrying `current` for `wait`, `None` when
+/// it keeps its own: a wait never blocking leaves it alone, one for ever
+/// removes it, one until a deadline sets that deadline's.
+pub(crate) fn net_timeout_change(
+    current: Option<Duration>,
+    wait: NetSocketWait,
+) -> Option<Option<Duration>> {
+    let timeout = match wait {
+        NetSocketWait::Never => return None,
+        NetSocketWait::Forever => None,
+        NetSocketWait::Until { timeout, .. } => Some(timeout),
+    };
+
+    (current != timeout).then_some(timeout)
+}
+
 /// The timeout a socket takes for `timeout`, at least [`NET_MIN_TIMEOUT`].
 pub(crate) fn socket_timeout(timeout: Duration) -> Duration {
     timeout.max(NET_MIN_TIMEOUT)
@@ -274,7 +278,10 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use crate::socket::NetSocketWait;
+    use crate::{
+        net_read_wait,
+        socket::{NetSocketWait, net_timeout_change},
+    };
 
     /// A socket operation a signal interrupted runs again, whatever the
     /// wait.
@@ -351,5 +358,41 @@ mod tests {
             assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
             assert_eq!(attempts, 1, "{wait:?}");
         }
+    }
+
+    /// A read asking none after one asking a timeout removes the timeout
+    /// from the socket, so late bytes are waited for.
+    #[test]
+    fn a_read_asking_none_after_one_asking_a_timeout_waits_for_late_bytes() {
+        let current = Some(Duration::from_millis(50));
+        let change = net_timeout_change(current, net_read_wait(None, None));
+        assert_eq!(change, Some(None));
+    }
+
+    /// The timeout a socket was opened under, the connect deadline, leaves
+    /// it at the first read asking none, plain or secured: neither the
+    /// connect nor the write deadline bounds a read.
+    #[test]
+    fn the_connect_deadline_leaves_no_timeout_on_a_stream() {
+        let opened = Some(Duration::from_millis(100));
+        let change = net_timeout_change(opened, net_read_wait(None, None));
+        assert_eq!(change, Some(None));
+    }
+
+    /// A read leaves its timeout on the socket, a zero-timeout read leaves
+    /// it there too, a read asking the same sets nothing, and a read asking
+    /// none removes it.
+    #[test]
+    fn a_stream_keeps_the_timeout_of_its_last_read() {
+        let timeout = Duration::from_millis(100);
+        let asked = net_read_wait(Some(timeout), None);
+        assert_eq!(net_timeout_change(None, asked), Some(Some(timeout)));
+
+        let zero = net_read_wait(Some(Duration::ZERO), None);
+        assert_eq!(net_timeout_change(Some(timeout), zero), None);
+        assert_eq!(net_timeout_change(Some(timeout), asked), None);
+
+        let none = net_read_wait(None, None);
+        assert_eq!(net_timeout_change(Some(timeout), none), Some(None));
     }
 }

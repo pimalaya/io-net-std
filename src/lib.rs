@@ -9,7 +9,9 @@
 //! names this crate in its `app!` to answer them:
 //!
 //! ```rust,ignore
-//! io_free::app! {
+//! use io_free::app;
+//!
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //! }
@@ -204,18 +206,19 @@ impl NetHostStd {
         let i = self.index(handle)?;
         let deadlines = self.deadlines(self.streams[i].profile);
         let transport = &mut self.streams[i].transport;
-        let timeout = timeout.or(deadlines.read.map(socket_timeout));
+        let wait = net_read_wait(timeout, deadlines.read);
         let write_timeout = deadlines.write;
 
-        let read = match timeout {
-            Some(Duration::ZERO) => transport.read_now(spare),
-            timeout => transport.read(spare, NetSocketWait::within(timeout), write_timeout),
+        let read = match wait {
+            NetSocketWait::Never => transport.read_now(spare),
+            wait => transport.read(spare, wait, write_timeout),
         };
 
         let lost = matches!(transport, NetTransport::Broken);
+        let bounded = !matches!(wait, NetSocketWait::Forever);
 
         read.map_err(|err| match err.kind() {
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock if timeout.is_some() || lost => {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock if bounded || lost => {
                 NetError::TimedOut
             }
             _ => NetError::failed(err),
@@ -267,14 +270,29 @@ impl NetHostStd {
     /// The deadlines of the streams of `profile`: each its own, else the
     /// view's.
     fn deadlines(&self, profile: NetProfile) -> NetDeadlines {
-        let view = &*self.view;
-        let own = view.profiles.get(&profile);
+        net_deadlines(&self.view, profile)
+    }
+}
 
-        NetDeadlines {
-            connect: own.and_then(|p| p.connect_timeout).or(view.connect_timeout),
-            read: own.and_then(|p| p.read_timeout).or(view.read_timeout),
-            write: own.and_then(|p| p.write_timeout).or(view.write_timeout),
-        }
+/// The deadlines of the streams of `profile` in `view`: each its own, else
+/// the view's.
+fn net_deadlines(view: &NetView, profile: NetProfile) -> NetDeadlines {
+    let own = view.profiles.get(&profile);
+
+    NetDeadlines {
+        connect: own.and_then(|p| p.connect_timeout).or(view.connect_timeout),
+        read: own.and_then(|p| p.read_timeout).or(view.read_timeout),
+        write: own.and_then(|p| p.write_timeout).or(view.write_timeout),
+    }
+}
+
+/// How long a read waits on its socket: the timeout it `asked`, else the
+/// read `deadline` of its profile, else for ever. A zero timeout asked
+/// never blocks.
+fn net_read_wait(asked: Option<Duration>, deadline: Option<Duration>) -> NetSocketWait {
+    match asked.or(deadline.map(socket_timeout)) {
+        Some(Duration::ZERO) => NetSocketWait::Never,
+        timeout => NetSocketWait::within(timeout),
     }
 }
 
@@ -471,59 +489,207 @@ fn settings(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{self, Write},
-        net::{TcpListener, TcpStream},
-    };
+    use std::{io, pin::pin, sync::Arc, time::Duration};
 
-    use io_free::buffer::Handle;
-    use io_net::connect::NetProfile;
+    use io_env::EnvGet;
+    use io_free::{
+        app::Serve,
+        buffer::{Handle, ReadBuffers},
+        io::Io,
+        pump::{Pump, PumpState},
+        vocab,
+    };
+    use io_net::{NetAsk, NetError, connect::NetProfile, net_group, wait::NetWaitFor};
 
     use crate::{
-        NetHostStd, NetStream,
-        socket::{NetRawSocket, NetSocket, NetSocketWait},
-        transport::NetTransport,
-        view::NetView,
+        NetDeadlines, NetHostStd, NetProfileAddError, net_deadlines, net_read_wait,
+        proxy::NetProxy,
+        settings,
+        socket::NetSocketWait,
+        view::{NetProfileView, NetView},
     };
 
-    /// A plain stream of `host` to a loopback peer, and the peer's end.
-    fn plain_pair(host: &mut NetHostStd) -> TcpStream {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (peer, _) = listener.accept().unwrap();
-        let raw = NetRawSocket::Tcp(socket);
-
-        host.streams.push(NetStream {
-            handle: Handle(0),
-            transport: NetTransport::Plain(NetSocket::new(raw)),
-            host: "localhost".into(),
-            profile: NetProfile::default(),
-        });
-
-        peer
+    vocab! {
+        Hand, HandYield, HandOutput {
+            Net(group net_group),
+            Env(EnvGet),
+        }
     }
 
-    /// A stream whose blocking mode cannot be restored after a read keeps
-    /// the bytes it read, and fails its next request.
+    /// A host over the default view.
+    fn host() -> NetHostStd {
+        NetHostStd::new(Arc::new(NetView::default()))
+    }
+
+    /// A profile added to a host already built is known from then on and
+    /// refused the second time; the view it was built from stays as it
+    /// was.
     #[test]
-    fn a_failed_restore_keeps_the_bytes_read() {
-        let view = NetView::default();
-        let mut host = NetHostStd::new(std::sync::Arc::new(view));
-        let mut peer = plain_pair(&mut host);
-        peer.write_all(b"hello").unwrap();
+    fn a_profile_added_late_is_known_and_refused_again() {
+        let view = Arc::new(NetView::default());
+        let mut host = NetHostStd::new(view.clone());
+        let late = NetProfile(1);
 
-        let transport = &mut host.streams[0].transport;
-        let lost = io::Error::other("lost");
-        let read = transport.restored(Ok(5), Err(lost));
+        assert!(settings(&mut host.profiles, late).is_err());
 
-        assert_eq!(read.unwrap(), 5);
-        assert!(matches!(transport, NetTransport::Broken));
+        let settings_view = NetProfileView {
+            proxy: NetProxy::None,
+            ..Default::default()
+        };
+        host.profile_add(late, settings_view).unwrap();
+        assert!(settings(&mut host.profiles, late).is_ok());
 
-        let mut buf = [0; 8];
-        let err = transport
-            .read(&mut buf, NetSocketWait::Forever, None)
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        let again = host.profile_add(late, NetProfileView::default());
+        assert_eq!(again, Err(NetProfileAddError::Exists(late)));
+        assert!(matches!(host.view.profiles[&late].proxy, NetProxy::None));
+        assert!(!view.profiles.contains_key(&late));
+    }
+
+    /// A profile of the view cannot be added again, its settings kept.
+    #[test]
+    fn a_profile_of_the_view_is_refused() {
+        let mut host = host();
+        let profile = NetProfile::default();
+
+        let settings_view = NetProfileView {
+            proxy: NetProxy::None,
+            ..Default::default()
+        };
+        let refused = host.profile_add(profile, settings_view);
+
+        assert_eq!(refused, Err(NetProfileAddError::Exists(profile)));
+        let proxy = &host.view.profiles[&profile].proxy;
+        assert!(matches!(proxy, NetProxy::System), "{proxy:?}");
+    }
+
+    /// The settings of a profile the host lacks fail, before a connect
+    /// opens anything.
+    #[test]
+    fn an_unknown_profile_is_refused_before_connecting() {
+        let mut host = host();
+
+        let refused = settings(&mut host.profiles, NetProfile(9));
+
+        let Err(NetError::Failed(err)) = refused else {
+            panic!("expected a refusal, got {refused:?}");
+        };
+        let kind = err.downcast_ref::<io::Error>().map(io::Error::kind);
+        assert_eq!(kind, Some(io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn an_unknown_handle_is_refused() {
+        let mut host = host();
+
+        assert!(host.write(Handle(7), b"x").is_err());
+        assert!(host.read(Handle(7), &mut [0u8; 1], None).is_err());
+        assert!(host.close(Handle(7)).is_err());
+    }
+
+    /// Streams and datagram sockets take their handles from one counter,
+    /// from 0.
+    #[test]
+    fn datagram_sockets_and_streams_share_no_handle() {
+        let mut host = host();
+
+        assert_eq!(host.handle(), Handle(0));
+        assert_eq!(host.handle(), Handle(1));
+    }
+
+    /// The module refuses a wait as unsupported: std's blocking sockets
+    /// have no poller.
+    #[test]
+    fn a_wait_is_refused_as_unsupported() {
+        let mut host = host();
+        let coroutine = pin!(async {
+            let io = Io::<Hand>::new();
+            io.wait(NetWaitFor::one(Handle(0), None), |_| ()).await
+        });
+        let mut pump = Pump::<Hand, _, _>::new(coroutine, ReadBuffers::new(8, 8));
+
+        let PumpState::Yielded { request, answer } = pump.resume() else {
+            panic!("the wait was not asked");
+        };
+        let HandYield::Net(ask) = request else {
+            panic!("an env read was asked");
+        };
+        host.serve(ask, answer);
+
+        let PumpState::Complete(Err(NetError::Failed(err))) = pump.resume() else {
+            panic!("the wait was not refused");
+        };
+        let kind = err.downcast_ref::<io::Error>().map(io::Error::kind);
+        assert_eq!(kind, Some(io::ErrorKind::Unsupported));
+    }
+
+    const DEADLINE: Duration = Duration::from_millis(100);
+
+    /// A read asking no timeout waits the read deadline.
+    #[test]
+    fn a_read_asking_none_times_out_under_the_read_deadline() {
+        let wait = net_read_wait(None, Some(DEADLINE));
+        assert!(matches!(wait, NetSocketWait::Until { timeout, .. } if timeout == DEADLINE));
+    }
+
+    /// A timeout asked wins over the read deadline.
+    #[test]
+    fn a_read_asking_a_timeout_keeps_it_under_the_read_deadline() {
+        let wait = net_read_wait(Some(DEADLINE), Some(Duration::from_secs(60)));
+        assert!(matches!(wait, NetSocketWait::Until { timeout, .. } if timeout == DEADLINE));
+    }
+
+    /// A zero timeout asked never blocks, whatever the read deadline.
+    #[test]
+    fn a_zero_timeout_read_waits_for_none_under_the_read_deadline() {
+        let wait = net_read_wait(Some(Duration::ZERO), Some(DEADLINE));
+        assert!(matches!(wait, NetSocketWait::Never), "{wait:?}");
+    }
+
+    /// Without a timeout asked nor a read deadline, a read waits for ever:
+    /// a connect or a write deadline never bounds it.
+    #[test]
+    fn a_read_asking_none_without_a_read_deadline_waits_for_ever() {
+        let wait = net_read_wait(None, None);
+        assert!(matches!(wait, NetSocketWait::Forever), "{wait:?}");
+    }
+
+    #[test]
+    fn a_profile_read_deadline_replaces_the_view_one_for_its_streams() {
+        let own = NetProfileView {
+            read_timeout: Some(DEADLINE),
+            ..Default::default()
+        };
+        let mut view = NetView {
+            read_timeout: Some(Duration::from_secs(60)),
+            write_timeout: Some(Duration::from_secs(30)),
+            ..NetView::default()
+        };
+        view.profiles.insert(NetProfile(1), own);
+
+        let replaced = net_deadlines(&view, NetProfile(1));
+        assert_eq!(replaced.read, Some(DEADLINE));
+        assert_eq!(replaced.write, Some(Duration::from_secs(30)));
+
+        let kept = net_deadlines(&view, NetProfile::default());
+        assert_eq!(kept.read, Some(Duration::from_secs(60)));
+    }
+
+    /// A handshake on an open stream, an upgrade or an accept, waits the
+    /// connect deadline, else the read one.
+    #[test]
+    fn a_handshake_without_a_connect_deadline_waits_the_read_one() {
+        let deadlines = NetDeadlines {
+            connect: None,
+            read: Some(DEADLINE),
+            write: None,
+        };
+        assert_eq!(deadlines.handshake(), Some(DEADLINE));
+
+        let deadlines = NetDeadlines {
+            connect: Some(Duration::from_secs(5)),
+            ..deadlines
+        };
+        assert_eq!(deadlines.handshake(), Some(Duration::from_secs(5)));
     }
 
     /// Under rustls, a record the session sends while reading (the
@@ -533,15 +699,23 @@ mod tests {
     #[test]
     fn a_write_made_by_a_tls_read_waits_the_write_timeout_at_most() {
         use std::{
-            sync::{Arc, mpsc},
+            io::Write,
+            net::{TcpListener, TcpStream},
+            sync::mpsc,
             thread,
-            time::Duration,
         };
 
-        use io_net::NetError;
-        use rustls::{ClientConfig, ClientConnection, RootCertStore};
+        use rustls::{
+            ClientConfig, ClientConnection, RootCertStore, crypto::ring::default_provider,
+        };
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        use crate::{
+            NetStream,
+            socket::{NetRawSocket, NetSocket},
+            transport::NetTransport,
+        };
+
+        let _ = default_provider().install_default();
         let config = ClientConfig::builder()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
@@ -587,7 +761,7 @@ mod tests {
                 write_timeout: Some(Duration::from_millis(100)),
                 ..NetView::default()
             };
-            let mut host = NetHostStd::new(std::sync::Arc::new(view));
+            let mut host = NetHostStd::new(Arc::new(view));
             host.streams.push(NetStream {
                 handle: Handle(0),
                 transport: NetTransport::Rustls(socket, session),

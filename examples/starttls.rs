@@ -8,7 +8,7 @@
 
 use std::{env, error::Error, sync::Arc};
 
-use io_free::{buffer::Handle, io::Io, run::Run};
+use io_free::{app, buffer::Handle, io::Io, run::Run};
 use io_net::{
     NetAsk, NetError, NetIo,
     connect::{NetEndpoint, NetProfile},
@@ -56,7 +56,7 @@ mod env_process {
     pub type Slot = EnvSlot;
 }
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: env_process;
 }

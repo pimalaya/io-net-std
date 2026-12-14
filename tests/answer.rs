@@ -2,16 +2,15 @@
 //!
 //! One answer per request of io-net's network group, through the net
 //! module of a catalogue: a coroutine connects, writes, reads its echo and
-//! closes, and a read asking no timeout takes the view's read deadline.
+//! closes, from an `App` outliving the configuration it was built from.
 
 mod env_std;
 
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
-    sync::{Arc, mpsc},
+    sync::Arc,
     thread,
-    time::Duration,
 };
 
 use io_free::{app, buffer::Handle, io::Io, run::Run};
@@ -107,45 +106,50 @@ fn an_app_outlives_the_configuration_it_was_built_from() {
     assert_eq!(line, b"hello\n");
 }
 
-/// Reads one byte of `handle`, asking no timeout.
-async fn read_one(io: Io<AppVocab>, port: u16) -> Result<u8, NetError> {
-    let endpoint = NetEndpoint::Tcp {
-        host: String::from("127.0.0.1"),
-        port,
-    };
-
-    let handle = io.connect(endpoint, NetProfile::default()).await?;
-
-    io.read_until(handle, |mut view| {
-        let byte = *view.data().first()?;
-        view.consume(1);
-        Some(byte)
-    })
-    .await
-}
-
+/// A Unix-domain endpoint connects to a real socket in a temporary
+/// directory, never through a proxy, and the stream answers as a TCP one.
+#[cfg(unix)]
 #[test]
-fn a_read_asking_none_is_answered_under_the_read_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (done, wait) = mpsc::channel();
+fn a_unix_endpoint_connects_to_its_socket() {
+    use std::os::unix::net::UnixListener;
+
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("echo.sock");
+    let listener = UnixListener::bind(&path).unwrap();
 
     thread::spawn(move || {
-        let view = NetView {
-            read_timeout: Some(Duration::from_millis(100)),
-            ..NetView::default()
-        };
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
 
-        let output = App::new(&Config(Arc::new(view))).run(|io| read_one(io, port));
-        let _ = done.send(output);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        writer.write_all(line.as_bytes()).unwrap();
     });
 
-    let (_peer, _) = listener.accept().unwrap();
-    let output = wait.recv_timeout(Duration::from_secs(5));
+    let endpoint = NetEndpoint::Unix(path.to_str().unwrap().into());
+    let view = NetView::default();
+    let mut app = App::new(&Config(Arc::new(view)));
 
-    let Ok(output) = output else {
-        panic!("still reading 5 s past a read deadline of 100 ms");
-    };
+    let line = app.run(|io| async move {
+        let handle = io.connect(endpoint, NetProfile::default()).await?;
+        io.write(handle, &[b"hello\n"]).await?;
 
-    assert!(matches!(output, Err(NetError::TimedOut)), "{output:?}");
+        let line = io
+            .read_until(handle, |mut view| {
+                let data = view.data();
+                let end = data.iter().position(|b| *b == b'\n')? + 1;
+                let line = data[..end].to_vec();
+                view.consume(end);
+                Some(line)
+            })
+            .await?;
+
+        io.close(handle).await?;
+        Ok::<_, NetError>(line)
+    });
+
+    assert_eq!(line.unwrap(), b"hello\n");
 }

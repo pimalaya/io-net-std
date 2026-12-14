@@ -13,10 +13,11 @@ mod env_std;
 
 use std::{
     env, fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    sync::Arc,
+    process,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -34,6 +35,7 @@ use io_net_std::{
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+    crypto::ring::default_provider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 
@@ -85,9 +87,9 @@ impl Drop for Pki {
 }
 
 fn pki(name: &str) -> Pki {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = default_provider().install_default();
 
-    let dir = env::temp_dir().join(format!("io-net-std-net-{name}-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!("io-net-std-net-{name}-{}", process::id()));
     fs::create_dir_all(&dir).unwrap();
 
     let ca_key = KeyPair::generate().unwrap();
@@ -327,32 +329,6 @@ fn two_reads_asking_different_timeouts_each_honour_their_own() {
     assert!(waited[2] >= short && waited[2] < long, "{waited:?}");
 }
 
-#[test]
-fn a_read_asking_none_after_one_asking_a_timeout_waits_for_late_bytes() {
-    let mut host = host_of(NetView::default());
-    let (handle, mut peer) = plain_pair(&mut host);
-
-    let read = host.read(handle, &mut [0u8; 8], Some(Duration::from_millis(50)));
-    assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
-
-    let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
-        peer.write_all(b"late\r\n").unwrap();
-        peer
-    });
-
-    assert_eq!(read_line(&mut host, handle), "late\r\n");
-    drop(writer.join().unwrap());
-}
-
-#[test]
-fn an_unknown_handle_is_refused() {
-    let mut host = host_of(NetView::default());
-
-    assert!(host.write(Handle(7), b"x").is_err());
-    assert!(host.read(Handle(7), &mut [0u8; 1], None).is_err());
-}
-
 /// A host whose profile 0 trusts the system roots alone and whose profile
 /// 1 trusts the run's CA.
 fn two_profiles(pki: &Pki) -> NetHostStd {
@@ -416,23 +392,6 @@ fn an_upgrade_takes_the_tls_of_its_streams_profile() {
     assert!(starttls(&mut host, NetProfile(0)).is_err());
 }
 
-#[test]
-fn an_unknown_profile_is_refused_before_connecting() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mut host = host_of(NetView::default());
-
-    let endpoint = NetEndpoint::Tcp {
-        host: "127.0.0.1".into(),
-        port,
-    };
-    let refused = host.connect(endpoint, NetProfile(9));
-    assert!(refused.is_err(), "{refused:?}");
-
-    listener.set_nonblocking(true).unwrap();
-    assert!(listener.accept().is_err(), "a socket was opened");
-}
-
 #[cfg(feature = "native-tls")]
 #[test]
 fn native_tls_secures_the_same_way() {
@@ -469,7 +428,7 @@ fn zero_reads(host: &mut NetHostStd, handle: Handle) -> Duration {
 }
 
 /// A plain stream to a loopback peer, with the peer's end.
-fn plain_pair(host: &mut NetHostStd) -> (Handle, std::net::TcpStream) {
+fn plain_pair(host: &mut NetHostStd) -> (Handle, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
 
@@ -573,7 +532,7 @@ fn serve_silent(starttls: bool) -> u16 {
 /// took, failing the test when it is still running after
 /// [`NET_DEADLINE_BOUND`].
 fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> (T, Duration) {
-    let (done, wait) = std::sync::mpsc::channel();
+    let (done, wait) = mpsc::channel();
     let start = Instant::now();
 
     thread::spawn(move || {
@@ -658,62 +617,6 @@ fn a_starttls_upgrade_against_a_silent_peer_fails_within_the_deadline() {
     assert!(matches!(upgraded, Err(NetError::TimedOut)), "{upgraded:?}");
 }
 
-/// Without a connect timeout, an upgrade waits the read timeout, as
-/// pimalaya-stream's STARTTLS did.
-#[test]
-fn a_starttls_upgrade_without_a_connect_deadline_waits_the_read_one() {
-    let port = serve_silent(true);
-
-    let (upgraded, _) = within(move || {
-        let tls = Tls {
-            provider: Some(TlsProvider::Rustls),
-            ..Default::default()
-        };
-        let mut host = host_of(NetView {
-            read_timeout: Some(NET_DEADLINE),
-            ..tls_view(tls)
-        });
-        let endpoint = NetEndpoint::Tcp {
-            host: "localhost".into(),
-            port,
-        };
-        let handle = host.connect(endpoint, NetProfile::default()).unwrap();
-        host.write(handle, b"STARTTLS\r\n").unwrap();
-        assert_eq!(read_line(&mut host, handle), "220 Go\r\n");
-        host.tls_upgrade(handle, "localhost", vec!["smtp".into()])
-    });
-
-    assert!(matches!(upgraded, Err(NetError::TimedOut)), "{upgraded:?}");
-}
-
-/// Without a connect timeout, an accept waits the read timeout too.
-#[test]
-fn a_tls_accept_without_a_connect_deadline_waits_the_read_one() {
-    let pki = pki("accept-deadline");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (tcp, _) = listener.accept().unwrap();
-    let accept = TlsAccept {
-        provider: Some(TlsProvider::Rustls),
-        crypto: None,
-        cert: pki.cert.clone(),
-        key: pki.key.clone(),
-    };
-
-    let (accepted, _) = within(move || {
-        let mut host = host_of(NetView {
-            read_timeout: Some(NET_DEADLINE),
-            tls_accept: Some(accept),
-            ..NetView::default()
-        });
-        let handle = host.attach(tcp).unwrap();
-        host.tls_accept(handle, vec!["smtp".into()])
-    });
-
-    assert!(matches!(accepted, Err(NetError::TimedOut)), "{accepted:?}");
-    drop(client);
-}
-
 #[test]
 fn a_peer_not_reading_fails_a_large_write_within_the_deadline() {
     let port = serve_silent(false);
@@ -785,7 +688,7 @@ fn serve_tls_counting(pki: &Pki) -> u16 {
         let conn = ServerConnection::new(config).unwrap();
         let mut tls = StreamOwned::new(conn, tcp);
         let mut buf = vec![0u8; NET_TLS_LARGE_WRITE];
-        std::io::Read::read_exact(&mut tls, &mut buf).unwrap();
+        tls.read_exact(&mut buf).unwrap();
         tls.write_all(b"all read\r\n").unwrap();
         tls.flush().unwrap();
         thread::sleep(Duration::from_secs(1));
@@ -819,7 +722,7 @@ fn without_deadlines_a_peer_reading_late_takes_the_whole_write() {
         let mut peer = peer;
         let mut buf = vec![0u8; 64 * 1024];
 
-        while let Ok(n @ 1..) = std::io::Read::read(&mut peer, &mut buf) {
+        while let Ok(n @ 1..) = peer.read(&mut buf) {
             count += n;
         }
 
@@ -831,152 +734,6 @@ fn without_deadlines_a_peer_reading_late_takes_the_whole_write() {
     host.close(handle).unwrap();
 
     assert_eq!(reader.join().unwrap(), size);
-}
-
-/// Accepts one TLS session and sends a line 300 ms after the handshake.
-fn serve_tls_late(pki: &Pki) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let config = pki.config.clone();
-
-    thread::spawn(move || {
-        let (tcp, _) = listener.accept().unwrap();
-        let conn = ServerConnection::new(config).unwrap();
-        let mut tls = StreamOwned::new(conn, tcp);
-
-        while tls.conn.is_handshaking() {
-            tls.conn.complete_io(&mut tls.sock).unwrap();
-        }
-
-        thread::sleep(Duration::from_millis(300));
-        tls.write_all(b"late\r\n").unwrap();
-        tls.flush().unwrap();
-        thread::sleep(Duration::from_secs(1));
-    });
-
-    port
-}
-
-#[test]
-fn the_connect_deadline_leaves_no_timeout_on_a_tls_stream() {
-    let pki = pki("connect-deadline-gone");
-    let port = serve_tls_late(&pki);
-    let mut host = bounded(pki_tls(&pki, TlsProvider::Rustls));
-
-    let handle = host.connect(tls_endpoint(port), NetProfile::default());
-    let handle = handle.unwrap();
-
-    assert_eq!(read_line(&mut host, handle), "late\r\n");
-}
-
-#[test]
-fn a_read_asking_none_times_out_under_the_read_deadline() {
-    let mut host = host_of(NetView {
-        read_timeout: Some(NET_DEADLINE),
-        ..NetView::default()
-    });
-    let (handle, peer) = plain_pair(&mut host);
-
-    let (read, elapsed) = within(move || {
-        let read = host.read(handle, &mut [0u8; 8], None);
-        drop(peer);
-        read
-    });
-
-    assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
-    assert!(elapsed >= NET_DEADLINE, "answered after {elapsed:?}");
-}
-
-#[test]
-fn a_read_asking_a_timeout_keeps_it_under_the_read_deadline() {
-    let mut host = host_of(NetView {
-        read_timeout: Some(Duration::from_secs(60)),
-        ..NetView::default()
-    });
-    let (handle, peer) = plain_pair(&mut host);
-
-    let (read, _) = within(move || {
-        let read = host.read(handle, &mut [0u8; 8], Some(NET_DEADLINE));
-        drop(peer);
-        read
-    });
-
-    assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
-}
-
-#[test]
-fn a_profile_read_deadline_replaces_the_view_one_for_its_streams() {
-    let own = NetProfileView {
-        read_timeout: Some(NET_DEADLINE),
-        ..Default::default()
-    };
-
-    let mut view = NetView {
-        read_timeout: Some(Duration::from_secs(60)),
-        ..NetView::default()
-    };
-
-    view.profiles.insert(NetProfile(1), own);
-
-    let mut host = host_of(view);
-    let (kept, mut kept_peer) = plain_pair(&mut host);
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = NetEndpoint::Tcp {
-        host: "127.0.0.1".into(),
-        port: listener.local_addr().unwrap().port(),
-    };
-    let replaced = host.connect(endpoint, NetProfile(1)).unwrap();
-    let (replaced_peer, _) = listener.accept().unwrap();
-
-    let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
-        kept_peer.write_all(b"late\r\n").unwrap();
-        kept_peer
-    });
-
-    let ((read, elapsed, line), _) = within(move || {
-        let start = Instant::now();
-        let read = host.read(replaced, &mut [0u8; 8], None);
-        let elapsed = start.elapsed();
-        let line = read_line(&mut host, kept);
-        drop(replaced_peer);
-        (read, elapsed, line)
-    });
-
-    assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
-    assert!(elapsed >= NET_DEADLINE, "answered after {elapsed:?}");
-    assert_eq!(line, "late\r\n");
-    drop(writer.join().unwrap());
-}
-
-#[test]
-fn a_zero_timeout_read_waits_for_none_under_the_read_deadline() {
-    let mut host = host_of(NetView {
-        read_timeout: Some(NET_DEADLINE),
-        ..NetView::default()
-    });
-    let (handle, _peer) = plain_pair(&mut host);
-
-    let elapsed = zero_reads(&mut host, handle);
-    assert!(elapsed < NET_ZERO_READ_BOUND, "waited {elapsed:?}");
-}
-
-#[test]
-fn the_deadlines_leave_no_timeout_on_a_plain_stream() {
-    let mut host = bounded(Tls::default());
-    let (handle, mut peer) = plain_pair(&mut host);
-
-    host.write(handle, b"ping\r\n").unwrap();
-
-    let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
-        peer.write_all(b"late\r\n").unwrap();
-        peer
-    });
-
-    assert_eq!(read_line(&mut host, handle), "late\r\n");
-    drop(writer.join().unwrap());
 }
 
 /// Accepts one connection on a host presenting the leaf of `pki` under
@@ -1067,10 +824,10 @@ fn native_tls_accepts_the_same_way() {
 /// module with its streams, which presents the view's certificate.
 #[test]
 fn a_server_coroutine_accepts_tls_through_the_net_module() {
-    use io_free::{io::Io, run::Run, vocab::Yields};
+    use io_free::{app, io::Io, run::Run, vocab::Yields};
     use io_net::{NetAsk, NetIo, tls::NetTlsAccept};
 
-    io_free::app! {
+    app! {
         net: io_net_std;
         env: crate::env_std;
     }
@@ -1118,50 +875,4 @@ fn a_server_coroutine_accepts_tls_through_the_net_module() {
     assert_eq!(alpn, b"smtp");
     assert_eq!(line, "echo ping\r\n");
     server.join().unwrap().unwrap();
-}
-
-#[test]
-fn an_accept_without_a_certificate_is_refused() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (tcp, _) = listener.accept().unwrap();
-
-    let mut host = host_of(NetView::default());
-    let handle = host.attach(tcp).unwrap();
-    let refused = host.tls_accept(handle, Vec::new());
-
-    let Err(NetError::Failed(err)) = refused else {
-        panic!("expected a refusal, got {refused:?}");
-    };
-    let kind = err.downcast_ref::<io::Error>().map(io::Error::kind);
-    assert_eq!(kind, Some(io::ErrorKind::Unsupported));
-
-    host.write(handle, b"still plain\r\n").unwrap();
-}
-
-/// A read leaves its timeout on the socket, a zero-timeout read leaves it
-/// there too, and a read asking none removes it.
-#[test]
-fn an_attached_stream_keeps_the_timeout_of_its_last_read() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (mut peer, _) = listener.accept().unwrap();
-
-    let mut host = host_of(NetView::default());
-    let handle = host.attach(socket.try_clone().unwrap()).unwrap();
-    let mut buf = [0; 8];
-
-    let timeout = Some(Duration::from_millis(100));
-    let read = host.read(handle, &mut buf, timeout);
-    assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
-    assert!(socket.read_timeout().unwrap().is_some());
-
-    let read = host.read(handle, &mut buf, Some(Duration::ZERO));
-    assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
-    assert!(socket.read_timeout().unwrap().is_some());
-
-    peer.write_all(b"hello").unwrap();
-    let read = host.read(handle, &mut buf, None);
-    assert!(matches!(read, Ok(5)), "{read:?}");
-    assert!(socket.read_timeout().unwrap().is_none());
 }

@@ -137,8 +137,9 @@ impl NetTransport {
         answer: io::Result<T>,
         restored: io::Result<()>,
     ) -> io::Result<T> {
-        if let Err(err) = restored {
-            debug!("drop stream whose socket mode was not restored: {err}");
+        let (answer, broken) = net_restored(answer, restored);
+
+        if broken {
             *self = Self::Broken;
         }
 
@@ -227,9 +228,56 @@ fn rustls_flush(
     Ok(())
 }
 
+/// The `answer` of a non-blocking read as it came, and whether its stream
+/// is lost: its socket could not be put back to blocking.
+fn net_restored<T>(answer: io::Result<T>, restored: io::Result<()>) -> (io::Result<T>, bool) {
+    match restored {
+        Ok(()) => (answer, false),
+        Err(err) => {
+            debug!("drop stream whose socket mode was not restored: {err}");
+            (answer, true)
+        }
+    }
+}
+
 fn broken() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotConnected,
         "Stream lost to a failed handshake, a timed out write or a socket mode change",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use crate::{
+        socket::NetSocketWait,
+        transport::{NetTransport, net_restored},
+    };
+
+    /// A stream whose blocking mode cannot be restored after a read keeps
+    /// the bytes it read and is lost; one restored is kept.
+    #[test]
+    fn a_failed_restore_keeps_the_bytes_read() {
+        let (read, lost) = net_restored(Ok(5), Err(io::Error::other("lost")));
+        assert_eq!(read.unwrap(), 5);
+        assert!(lost);
+
+        let (read, lost) = net_restored(Ok(5), Ok(()));
+        assert_eq!(read.unwrap(), 5);
+        assert!(!lost);
+    }
+
+    /// A lost stream fails its next request as not connected.
+    #[test]
+    fn a_lost_stream_fails_its_next_read() {
+        let mut transport = NetTransport::Broken;
+        let mut buf = [0; 8];
+
+        let err = transport
+            .read(&mut buf, NetSocketWait::Forever, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
 }
