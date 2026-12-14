@@ -19,14 +19,13 @@ Every application on io-free asking the network runs this host, and the net host
 
 ## Deliberately std
 
-The host performs I/O on std's blocking sockets, so the no_std layer checks of the org guide do not apply. No feature names a domain or a runtime: the crate is the net domain's std host. The features pick the TLS provider, and each set builds and passes its suite on its own; `script` adds the scripted network for tests, whose suite (tests/script.rs) runs with it on:
+The host performs I/O on std's blocking sockets, so the no_std layer checks of the org guide do not apply. No feature names a domain or a runtime: the crate is the net domain's std host. The features pick the TLS provider alone, and each set builds and passes its suite on its own:
 
 ```sh
 cargo test                                                  # rustls-ring (default)
 cargo test --no-default-features --features rustls-aws
 cargo test --no-default-features --features native-tls
 cargo test --no-default-features                            # no provider: TLS refused
-cargo test --features script --test script                  # the scripted network
 cargo test --all-features                                   # vendored builds OpenSSL
 ```
 

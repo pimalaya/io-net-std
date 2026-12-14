@@ -65,15 +65,6 @@
 //! settings still build and every handshake fails naming the missing
 //! features.
 //!
-//! ## Scripted network
-//!
-//! The `script` feature adds the `script` module, off by default: an
-//! in-memory network answering every request from a script and recording
-//! them, the one a test on io-net takes rather than writing its own. It names
-//! `Module<'a>` and `Slot` too (`net: io_net_std::script;`), and an
-//! application's own net module may hold it beside [`NetHostStd`], whose
-//! request methods it shares.
-//!
 //! ## Other runtimes
 //!
 //! What every net host shares is public here, for the hosts of other
@@ -88,8 +79,6 @@ pub mod connect;
 mod datagram;
 mod open;
 pub mod proxy;
-#[cfg(feature = "script")]
-pub mod script;
 mod secure;
 mod socket;
 pub mod tls;

@@ -72,11 +72,10 @@ The net module asks the environment for the system's proxy (`EnvGet`), so the ca
 - **Proxies**: SOCKS5 or HTTP `CONNECT` per profile, or the environment's `all_proxy`, `https_proxy` and `no_proxy`, TLS still ending at the server; the route is decided by a coroutine, the host knows no proxy.
 - **TLS**: Rustls (`rustls-ring`, `rustls-aws`) or Native TLS (`native-tls`, `vendored` building OpenSSL from source), mutual TLS, a pinned server certificate.
 - **Deadlines**: connect, read and write timeouts, a zero-timeout read never blocking, interrupted and not-ready socket operations run again.
-- **Scripted network**: the `script` feature adds an in-memory network answering every request from a script and recording them, the net module of your tests, or a value your own net module holds beside the std host.
 - **Shared**: the settings, the proxies, the connect front and the TLS configurations are public, for the net hosts of other runtimes to build on.
 
 > [!TIP]
-> io-net-std is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to pick the TLS provider, `rustls-ring` by default, and to add the scripted network for tests, `script`. The feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-net-std/latest/features).
+> io-net-std is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to pick the TLS provider, `rustls-ring` by default. The feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-net-std/latest/features).
 
 ## Usage
 

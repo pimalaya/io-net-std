@@ -22,7 +22,6 @@ rustls-aws = ["dep:rustls", "dep:rustls-platform-verifier", "rustls/aws-lc-rs"]
 rustls-ring = ["dep:rustls", "dep:rustls-platform-verifier", "rustls/ring"]
 native-tls = ["dep:native-tls", "native-tls/alpn", "native-tls/alpn-accept"]
 vendored = ["native-tls?/vendored"]
-script = []
 
 [[example]]
 name = "tls"
@@ -31,11 +30,6 @@ path = "examples/tls.rs"
 [[example]]
 name = "starttls"
 path = "examples/starttls.rs"
-
-[[test]]
-name = "script"
-path = "tests/script.rs"
-required-features = ["script"]
 
 [dev-dependencies]
 env_logger = "0.11"
