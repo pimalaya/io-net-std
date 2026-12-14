@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added public access to the provider configurations built from the TLS settings, for the net hosts of other runtimes: `tls::tls_provider`, `tls::rustls::client_config` and `server_config`, `tls::native_tls::connector_builder` and `acceptor`. These return rustls and native-tls types, so a major release of either is a major release of this crate (as `TlsError`, holding their errors, already made it). `client_config` and `server_config` install their crypto provider as the process default when none is.
 
+- Added the `script` feature and its `script` module: `NetScript`, an in-memory network answering every io-net request from a script and recording them, for the tests of the crates on io-net (GUIDELINES tests-002). It is the net module of a test catalogue (`net: io_net_std::script;`, built from the script itself) and a value an application's own net module holds beside `NetHostStd`, whose request methods it shares. Each connection plays its scripted steps (`NetScriptStep`: a reply, a close, a reset, an end, a read or write failure, a hang), then the shared steps, then a responder, else its stream ends; a zero-timeout read sees only what the server did while idle; peers route connections by host or host and port; `events`, `connections`, `requests` and `left` tell what happened. No new dependency.
+
 ### Changed
 
 - The host no longer removes a stream's read buffer when it answers its close: the pump forgets it as it hands the close out (io-free's `App::close` is gone).

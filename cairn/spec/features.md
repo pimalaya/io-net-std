@@ -6,7 +6,7 @@ status: current
 
 # Features
 
-The cargo features pick the TLS provider, and nothing else: the crate is the net domain's std host, so no feature names a domain or a runtime.
+The cargo features pick the TLS provider, and add the scripted network for tests: the crate is the net domain's std host, so no feature names a domain or a runtime.
 
 ### Requirement: TLS providers alone
 
@@ -21,3 +21,12 @@ The crate SHALL offer `rustls-ring` (rustls on ring), `rustls-aws` (rustls on aw
 - GIVEN an application enabling `native-tls` alone
 - WHEN it builds
 - THEN it pulls no rustls, and its TLS sessions run on the platform library
+
+### Requirement: The scripted network feature
+
+The crate SHALL offer `script`, off by default and pulling no dependency, which adds the `script` module, the scripted network for tests (see script). It names no domain or runtime: it is the net module a test catalogue holds in place of the std host.
+
+#### Scenario: A test enabling the feature
+- GIVEN a crate whose tests take io-net-std with the `script` feature
+- WHEN a test names `net: io_net_std::script;` in its catalogue
+- THEN its coroutines run on a scripted network, no socket opened
