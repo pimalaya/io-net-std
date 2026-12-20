@@ -55,7 +55,7 @@ io-net-std SHALL be the base of the net hosts of other runtimes (io-net-tokio, i
 
 ### Requirement: One answer per network request
 
-`NetHostStd` SHALL implement io-free's `Serve` for io-net's `Net` group alone, which holds every network request, as one module: streams and datagram sockets in one handle table. It SHALL answer `NetConnect` through its front (see "A connection decided by the front"), `NetTlsAccept` with `tls_accept` (see "TLS accepted as the server"), `NetBind` and `NetSendTo` with `bind` and `send_to` (see "Datagram sockets"), refuse `NetWait` (see "No wait"), and answer each other request with the method matching it. Answering a close, it SHALL drop the socket alone and leave the read buffers: the pump forgets the stream's buffer and out-of-step mark as it hands the close out, whatever the host answers. Handles SHALL never be minted again, so the host never has to forget a buffer for a number reused.
+`NetHostStd` SHALL implement io-free's `Serve` for io-net's `Net` group alone, which holds every network request, as one module: streams and datagram sockets in one handle table. It SHALL answer `NetConnect` through its front (see "A connection decided by the front"), `NetTlsAccept` with `tls_accept` (see "TLS accepted as the server"), `NetBind` and `NetSendTo` with `bind` and `send_to` (see "Datagram sockets"), `NetWait` with `wait` (see "A wait on a poller"), and answer each other request with the method matching it. Answering a close, it SHALL drop the socket alone and leave the read buffers: the pump forgets the stream's buffer and out-of-step mark as it hands the close out, whatever the host answers. Handles SHALL never be minted again, so the host never has to forget a buffer for a number reused.
 
 #### Scenario: A stream closed
 - GIVEN a stream whose read buffer holds unread bytes
@@ -238,11 +238,42 @@ The view's `NetView::tls_accept` SHALL give the host the certificate chain and k
 - WHEN it sends `hello` to a peer
 - THEN the peer receives `hello` from the address bound, and the buffer comes back empty
 
-### Requirement: No wait
+### Requirement: A wait on a poller
 
-The `Serve` of `NetHostStd` SHALL refuse `NetWait` with `NetError::Failed` over an `io::Error` of kind `Unsupported`: a wait watches several handles against a deadline on the host's clock and wakes on a notification of the application, which std's blocking sockets cannot do without a poller.
+`NetHostStd::wait` SHALL answer `NetWait` on a poller (the `polling` crate: epoll, kqueue, IOCP or poll), watching the datagram sockets and streams (plain, TLS, Unix-domain) of the wait for readability. It SHALL answer, in this order of priority, `NetWoken::Notified` when a notification is pending, else the first datagram or the stream bytes ready on a handle (`NetAnswer::received`, one datagram whole with its peer, or `NetAnswer::streamed`, each with the clock), else `NetWoken::Deadline` once the deadline has passed. The deadline and every `now` answered SHALL be on io-time-std's `now()`, the process-wide clock `TimeNow` answers (see the io-time-std spec), so a coroutine mixing both sees one clock. A datagram not matching the wait's `NetFilter` SHALL be dropped, the filter being plain data the host applies, and the wait SHALL go on for the time left. A datagram SHALL be read whole and alone: one per wait, the next left in the socket, so two waits in a row lose none. A stream read by a wait SHALL answer as a read does (zero bytes at its end).
 
-#### Scenario: A coroutine waiting for a reply
-- GIVEN a coroutine that bound a socket and sent a datagram, both answered
-- WHEN it waits on the socket
-- THEN the wait fails as `Unsupported`
+A stream whose transport may hold decrypted plaintext the socket does not show (TLS under Rustls or Native TLS) or is lost SHALL be read without blocking before the host polls, so plaintext already decrypted and buffered ends the wait at once, as unread bytes do in the pump; a plain stream is read once the poller tells it readable. A handle the host does not hold SHALL fail the wait as `NetError::Failed` over an `io::Error` of kind `NotFound`. A poll interrupted by a signal SHALL answer `NetError::Interrupted`. A wait SHALL leave no socket registered in the poller once it returns.
+
+`NetHostStd::notifier` SHALL give a `NetNotifier`, cloneable, `Send` and `Sync`, whose `notify` ends the wait pending on the host, or the next one if none is, with `NetWoken::Notified`: notifications sent before it count as one. The poller is created at the first `notifier` or the first wait.
+
+#### Scenario: A datagram on one of several handles
+- GIVEN two bound sockets and a peer sending `hello` to the second
+- WHEN a coroutine waits on both with a deadline far ahead
+- THEN the wait answers a datagram on the second socket, from the peer, holding `hello` whole, with the host's clock
+
+#### Scenario: The deadline
+- GIVEN a wait on a bound socket with nothing sent, its deadline 80 ms ahead on io-time-std's clock
+- WHEN no datagram comes
+- THEN the wait answers `Deadline` after 80 ms with a clock past the deadline
+
+#### Scenario: A notification from another thread
+- GIVEN a wait with no deadline, and a notifier from the host
+- WHEN another thread calls `notify` 80 ms later
+- THEN the wait answers `Notified`; a `notify` sent while no wait is pending ends the next wait only
+
+#### Scenario: Decrypted plaintext in a TLS session
+- GIVEN a TLS stream whose session holds plaintext past what the last read took, the socket silent
+- WHEN a coroutine waits on it
+- THEN the wait answers those bytes at once, without waiting for the socket
+
+#### Scenario: A filter dropping a datagram
+- GIVEN a wait filtering datagrams from peer A, datagrams from peer B queued before and after A's
+- WHEN the wait runs
+- THEN it answers A's datagram, B's before it dropped, and B's after it is still there for the next wait
+
+#### Scenario: Two waits in a row
+- GIVEN five datagrams queued on a socket
+- WHEN a coroutine waits five times in a row
+- THEN each wait answers one datagram, in order, and a sixth times out
+
+Platform notes: a Windows build polls AF_UNIX sockets (uds_windows) through IOCP and the BSDs and macOS through kqueue; both are built on the `polling` crate's backends and only the Linux backend is exercised by this repository's tests.

@@ -64,5 +64,5 @@ impl NetHostStd {
 #[derive(Debug)]
 pub(crate) struct NetDatagram {
     pub(crate) handle: Handle,
-    socket: UdpSocket,
+    pub(crate) socket: UdpSocket,
 }

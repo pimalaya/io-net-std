@@ -146,6 +146,24 @@ impl NetTransport {
         answer
     }
 
+    /// The socket under the stream, none once it is lost.
+    pub(crate) fn socket(&self) -> Option<&NetSocket> {
+        match self {
+            Self::Plain(socket) => Some(socket),
+            #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
+            Self::Rustls(socket, _) => Some(socket),
+            #[cfg(feature = "native-tls")]
+            Self::NativeTls(session) => Some(session.get_ref()),
+            Self::Broken => None,
+        }
+    }
+
+    /// Whether plaintext may wait in the session while the socket reads
+    /// empty, or the stream is lost: the poller cannot tell it ready.
+    pub(crate) fn buffers(&self) -> bool {
+        !matches!(self, Self::Plain(_))
+    }
+
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         match self {
             Self::Plain(socket) => socket.set_nonblocking(nonblocking),

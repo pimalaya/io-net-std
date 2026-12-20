@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added the answer to io-net's `NetWait`, previously refused as `Unsupported`: `NetHostStd::wait` watches the datagram sockets and streams (plain, TLS, Unix-domain) of a wait on a poller (the `polling` crate) against its deadline, and ends at the first datagram (whole, from its peer), the first stream bytes, a notification or the deadline. Datagrams a wait's `NetFilter` refuses are dropped, and plaintext a TLS session already decrypted ends the wait at once.
+
+  `NetHostStd::notifier` gives a cloneable `Send + Sync` `wait::NetNotifier` whose `notify` ends the pending wait, or the next one, with `NetWoken::Notified`. Deadlines and each wake's clock are io-time-std's `now()`, the one process-wide clock, so the net and time hosts agree: the crate now depends on io-time-std and `polling`.
+
 - Added the blocking std host of the io-net requests, carved out of io-free-hosts' `net` and `tls` modules: `NetHostStd`, its view, profiles, proxies, connect front and TLS settings, behaviour unchanged.
 
   The crate is the net module itself: a catalogue names `net: io_net_std;`, the root exporting `Module<'a>` (`NetHostStd`) and `Slot` (`io_net::NetSlot`). Paths `io_free_hosts::net::std` become `io_net_std` (`NetHostStd`, `NetProfileAddError`), `io_free_hosts::net::view` becomes `io_net_std::view`, `io_free_hosts::net::proxy` becomes `io_net_std::proxy`, `io_free_hosts::net::connect` becomes `io_net_std::connect`, and `io_free_hosts::tls` becomes `io_net_std::tls`.

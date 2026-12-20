@@ -51,8 +51,9 @@
 //! datagram sockets (datagram), and the sockets with their timeouts and
 //! retries (socket, transport). Failures reach the coroutine as
 //! [`NetError`], their source chain kept; a deadline passing is
-//! [`NetError::TimedOut`]. `NetWait` is refused: std's blocking sockets
-//! cannot watch several handles without a poller.
+//! [`NetError::TimedOut`]. `NetWait` is answered by a poller (see wait),
+//! its deadline on io-time-std's clock, a [`wait::NetNotifier`] ending it
+//! from another thread.
 //!
 //! Handles count from 0, streams and sockets together, and a number is never
 //! minted again. A close drops the socket; the pump forgets the stream's
@@ -86,6 +87,7 @@ mod socket;
 pub mod tls;
 mod transport;
 pub mod view;
+pub mod wait;
 
 use std::{
     collections::BTreeMap, error::Error, fmt, future::Future, io, sync::Arc, time::Duration,
@@ -104,7 +106,6 @@ use io_net::{
     connect::{NetConnect, NetConnectTo, NetOpen, NetProfile},
     datagram::{DatagramIo, NetBind, NetSendTo},
     tls::{NetTlsAccept, NetTlsUpgrade},
-    wait::NetWait,
 };
 use log::debug;
 
@@ -116,6 +117,7 @@ use crate::{
     tls::Tls,
     transport::NetTransport,
     view::{NetProfileView, NetView},
+    wait::NetShared,
 };
 
 /// The streams and datagram sockets of an application, each behind its
@@ -131,6 +133,7 @@ pub struct NetHostStd {
     accept: Option<NetAccept>,
     streams: Vec<NetStream>,
     datagrams: Vec<NetDatagram>,
+    shared: Option<Arc<NetShared>>,
     next: u32,
 }
 
@@ -160,6 +163,7 @@ impl NetHostStd {
             accept,
             streams: Vec::new(),
             datagrams: Vec::new(),
+            shared: None,
             next: 0,
         }
     }
@@ -318,9 +322,7 @@ where
     /// Answers every request but `NetConnect`, which only the front
     /// answers: asked here, it is refused rather than opened directly.
     ///
-    /// `NetWait` is refused as `Unsupported`: std's blocking sockets cannot
-    /// watch several handles against a deadline without a poller, which
-    /// this crate does not carry.
+    /// `NetWait` is answered by [`NetHostStd::wait`], on a poller.
     fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
         match ask {
             NetYield::Connect(_) => {
@@ -370,11 +372,7 @@ where
                 let sent = self.send_to(params.handle, params.peer, params.datagram);
                 answer.reply(<V as Yields<NetSendTo>>::reply(sent));
             }
-            NetYield::Wait(_) => {
-                let err = "NetHostStd answers no wait: std sockets have no poller";
-                let err = io::Error::new(io::ErrorKind::Unsupported, err);
-                answer.fail::<NetWait>(NetError::failed(err));
-            }
+            NetYield::Wait(params) => self.wait(&params, answer),
         }
     }
 
@@ -499,7 +497,12 @@ mod tests {
         pump::{Pump, PumpState},
         vocab,
     };
-    use io_net::{NetAsk, NetError, connect::NetProfile, net_group, wait::NetWaitFor};
+    use io_net::{
+        NetAsk, NetError,
+        connect::NetProfile,
+        net_group,
+        wait::{NetWaitFor, NetWoken},
+    };
 
     use crate::{
         NetDeadlines, NetHostStd, NetProfileAddError, net_deadlines, net_read_wait,
@@ -596,14 +599,25 @@ mod tests {
         assert_eq!(host.handle(), Handle(1));
     }
 
-    /// The module refuses a wait as unsupported: std's blocking sockets
-    /// have no poller.
-    #[test]
-    fn a_wait_is_refused_as_unsupported() {
-        let mut host = host();
-        let coroutine = pin!(async {
+    /// Runs one wait on `host` by hand, answering what ended it by name.
+    fn waited(
+        host: &mut NetHostStd,
+        wait: NetWaitFor,
+    ) -> Result<(Option<Duration>, &'static str), NetError> {
+        let coroutine = pin!(async move {
             let io = Io::<Hand>::new();
-            io.wait(NetWaitFor::one(Handle(0), None), |_| ()).await
+
+            io.wait(wait, |wake| {
+                let ended = match wake.woken {
+                    NetWoken::Datagram { .. } => "datagram",
+                    NetWoken::Bytes { .. } => "bytes",
+                    NetWoken::Deadline => "deadline",
+                    NetWoken::Notified => "notified",
+                };
+
+                (wake.now, ended)
+            })
+            .await
         });
         let mut pump = Pump::<Hand, _, _>::new(coroutine, ReadBuffers::new(8, 8));
 
@@ -615,11 +629,53 @@ mod tests {
         };
         host.serve(ask, answer);
 
-        let PumpState::Complete(Err(NetError::Failed(err))) = pump.resume() else {
-            panic!("the wait was not refused");
+        let PumpState::Complete(done) = pump.resume() else {
+            panic!("the wait was not answered");
+        };
+        done
+    }
+
+    /// A wait with nothing to watch ends at its deadline, which has passed
+    /// on the host's clock, and says what time it is.
+    #[test]
+    fn a_wait_past_its_deadline_answers_it_with_the_clock() {
+        let mut host = host();
+        let wait = NetWaitFor {
+            deadline: Some(Duration::ZERO),
+            ..Default::default()
+        };
+
+        let (now, ended) = waited(&mut host, wait).unwrap();
+        assert_eq!(ended, "deadline");
+        assert!(now.unwrap() > Duration::ZERO);
+    }
+
+    /// A notification sent before the wait ends it, and only the next one.
+    #[test]
+    fn a_notification_ends_the_next_wait_once() {
+        let mut host = host();
+        let notifier = host.notifier().unwrap();
+        notifier.notify().unwrap();
+
+        let wait = NetWaitFor {
+            deadline: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert_eq!(waited(&mut host, wait).unwrap().1, "notified");
+        assert_eq!(waited(&mut host, wait).unwrap().1, "deadline");
+    }
+
+    /// A wait on a handle the host does not hold fails as a lost
+    /// connection would, naming it unknown.
+    #[test]
+    fn a_wait_on_an_unknown_handle_fails() {
+        let mut host = host();
+
+        let Err(NetError::Failed(err)) = waited(&mut host, NetWaitFor::one(Handle(0), None)) else {
+            panic!("the wait did not fail");
         };
         let kind = err.downcast_ref::<io::Error>().map(io::Error::kind);
-        assert_eq!(kind, Some(io::ErrorKind::Unsupported));
+        assert_eq!(kind, Some(io::ErrorKind::NotFound));
     }
 
     const DEADLINE: Duration = Duration::from_millis(100);
