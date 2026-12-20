@@ -231,18 +231,23 @@ The view's `NetView::tls_accept` SHALL give the host the certificate chain and k
 
 ### Requirement: Datagram sockets
 
-`NetHostStd::bind` SHALL bind a UDP socket on the address `NetBind` names and answer its handle with the address bound, the port the system picked for port 0. `NetHostStd::send_to` SHALL send a datagram whole from the socket named, a datagram sent in part failing, and hand the buffer back emptied. `close` SHALL drop a datagram socket as it drops a stream.
+`NetHostStd::bind` SHALL bind a UDP socket on the address `NetBind` names and answer its handle with the address bound, the port the system picked for port 0. `NetHostStd::send_to` SHALL send a datagram whole from the socket named, a datagram sent in part failing, and hand the buffer back emptied. When the socket send buffer is full, `send_to` SHALL wait for the socket to be writable on the poller, for the write timeout of the default profile at most, then answer `NetError::TimedOut`, the datagram never sent in part. `close` SHALL drop a datagram socket as it drops a stream, taking it out of the poller first.
 
 #### Scenario: A datagram to a peer
 - GIVEN a socket bound on `127.0.0.1:0`
 - WHEN it sends `hello` to a peer
 - THEN the peer receives `hello` from the address bound, and the buffer comes back empty
 
+#### Scenario: A send into a full buffer
+- GIVEN a socket whose send buffer is full and a write timeout of 100 ms
+- WHEN a coroutine sends a datagram
+- THEN the send waits for writability on the poller and answers `TimedOut` after 100 ms if the buffer stays full, else sends the datagram whole
+
 ### Requirement: A wait on a poller
 
 `NetHostStd::wait` SHALL answer `NetWait` on a poller (the `polling` crate: epoll, kqueue, IOCP or poll), watching the datagram sockets and streams (plain, TLS, Unix-domain) of the wait for readability. It SHALL answer, in this order of priority, `NetWoken::Notified` when a notification is pending, else the first datagram or the stream bytes ready on a handle (`NetAnswer::received`, one datagram whole with its peer, or `NetAnswer::streamed`, each with the clock), else `NetWoken::Deadline` once the deadline has passed. The deadline and every `now` answered SHALL be on io-time-std's `now()`, the process-wide clock `TimeNow` answers (see the io-time-std spec), so a coroutine mixing both sees one clock. A datagram not matching the wait's `NetFilter` SHALL be dropped, the filter being plain data the host applies, and the wait SHALL go on for the time left. A datagram SHALL be read whole and alone: one per wait, the next left in the socket, so two waits in a row lose none. A stream read by a wait SHALL answer as a read does (zero bytes at its end).
 
-A stream whose transport may hold decrypted plaintext the socket does not show (TLS under Rustls or Native TLS) or is lost SHALL be read without blocking before the host polls, so plaintext already decrypted and buffered ends the wait at once, as unread bytes do in the pump; a plain stream is read once the poller tells it readable. A handle the host does not hold SHALL fail the wait as `NetError::Failed` over an `io::Error` of kind `NotFound`. A poll interrupted by a signal SHALL answer `NetError::Interrupted`. A wait SHALL leave no socket registered in the poller once it returns.
+A stream whose transport may hold decrypted plaintext the socket does not show (TLS under Rustls or Native TLS) or is lost SHALL be read without blocking before the host polls, so plaintext already decrypted and buffered ends the wait at once, as unread bytes do in the pump; a plain stream is read once the poller tells it readable. A handle the host does not hold SHALL fail the wait as `NetError::Failed` over an `io::Error` of kind `NotFound`. A poll interrupted by a signal SHALL answer `NetError::Interrupted`. A datagram socket SHALL be non-blocking for its whole life and stay registered in the poller across waits while a wait watches it, re-armed only after an event was delivered (events being oneshot), and taken out when a wait no longer names it or it is closed. Before polling, a wait SHALL try each datagram socket it names with a non-blocking receive, so a datagram already queued answers it with no poll. A wait SHALL leave no stream registered in the poller once it returns: streams are registered for each poll and taken out after.
 
 `NetHostStd::notifier` SHALL give a `NetNotifier`, cloneable, `Send` and `Sync`, whose `notify` ends the wait pending on the host, or the next one if none is, with `NetWoken::Notified`: notifications sent before it count as one. The poller is created at the first `notifier` or the first wait.
 
@@ -275,5 +280,15 @@ A stream whose transport may hold decrypted plaintext the socket does not show (
 - GIVEN five datagrams queued on a socket
 - WHEN a coroutine waits five times in a row
 - THEN each wait answers one datagram, in order, and a sixth times out
+
+#### Scenario: A socket watched, unwatched, then watched again
+- GIVEN two bound sockets, a wait on the first ended by its deadline, then a wait on the second alone, a datagram queued for the first meanwhile
+- WHEN a wait names the first again
+- THEN it answers that datagram, the first socket having left the poller for the second wait and come back
+
+#### Scenario: A closed socket
+- GIVEN a socket a wait watched, then closed
+- WHEN a later wait names another socket
+- THEN the closed socket is out of the poller, its datagrams ignored, and a wait naming it fails as `NotFound`
 
 Platform notes: a Windows build polls AF_UNIX sockets (uds_windows) through IOCP and the BSDs and macOS through kqueue; both are built on the `polling` crate's backends and only the Linux backend is exercised by this repository's tests.

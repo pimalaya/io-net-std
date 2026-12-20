@@ -423,3 +423,74 @@ mod tls {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn a_socket_unwatched_by_a_wait_loses_nothing_when_watched_again() {
+    let mut app = app();
+    let (first, first_local) = bind(&mut app);
+    let (second, second_local) = bind(&mut app);
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = peer.local_addr().unwrap();
+
+    let ask = waiting(&[first], in_ms(30));
+    let (_, seen) = app.run(|io| wait(io, ask)).unwrap();
+    assert_eq!(seen, Seen::Deadline);
+
+    peer.send_to(b"second", second_local).unwrap();
+    let ask = waiting(&[second], in_ms(5_000));
+    let (_, seen) = app.run(|io| wait(io, ask)).unwrap();
+    assert_eq!(seen, Seen::Datagram(second, from, b"second".to_vec()));
+
+    peer.send_to(b"first", first_local).unwrap();
+    let ask = waiting(&[first, second], in_ms(5_000));
+    let (_, seen) = app.run(|io| wait(io, ask)).unwrap();
+    assert_eq!(seen, Seen::Datagram(first, from, b"first".to_vec()));
+}
+
+#[test]
+fn a_datagram_sent_while_a_wait_blocks_ends_it_wait_after_wait() {
+    let mut app = app();
+    let (handle, local) = bind(&mut app);
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = peer.local_addr().unwrap();
+
+    let thread = thread::spawn(move || {
+        for n in 0..4u8 {
+            thread::sleep(Duration::from_millis(40));
+            peer.send_to(&[n], local).unwrap();
+        }
+    });
+
+    for n in 0..4u8 {
+        let ask = waiting(&[handle], in_ms(5_000));
+        let (_, seen) = app.run(|io| wait(io, ask)).unwrap();
+        assert_eq!(seen, Seen::Datagram(handle, from, vec![n]));
+    }
+
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_closed_socket_ends_no_later_wait() {
+    let mut app = app();
+    let (closed, closed_local) = bind(&mut app);
+    let (open, open_local) = bind(&mut app);
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = peer.local_addr().unwrap();
+
+    let ask = waiting(&[closed, open], in_ms(30));
+    let (_, seen) = app.run(|io| wait(io, ask)).unwrap();
+    assert_eq!(seen, Seen::Deadline);
+
+    app.run(|io| async move { io.close(closed).await }).unwrap();
+    peer.send_to(b"gone", closed_local).unwrap();
+    peer.send_to(b"here", open_local).unwrap();
+
+    let ask = waiting(&[open], in_ms(5_000));
+    let (_, seen) = app.run(|io| wait(io, ask)).unwrap();
+    assert_eq!(seen, Seen::Datagram(open, from, b"here".to_vec()));
+
+    let ask = waiting(&[closed], in_ms(5_000));
+    let result = app.run(|io| wait(io, ask));
+    assert!(matches!(result, Err(NetError::Failed(_))), "{result:?}");
+}

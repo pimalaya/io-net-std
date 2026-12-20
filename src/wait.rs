@@ -32,7 +32,7 @@ use io_net::{
 use log::{debug, trace};
 use polling::{Event, Events, Poller};
 
-use crate::{NetHostStd, socket::NetRawSocket};
+use crate::{NetHostStd, datagram::NetDatagram, socket::NetRawSocket};
 
 /// The longest a poll blocks: a deadline further away is polled in steps.
 const WAIT_MAX_POLL: Duration = Duration::from_secs(3600);
@@ -142,12 +142,13 @@ impl NetHostStd {
             }
 
             for handle in handles {
-                let held = self
-                    .streams
-                    .iter()
-                    .any(|s| s.handle == *handle && s.transport.buffers());
+                let queued = self.datagrams.iter().any(|d| d.handle == *handle)
+                    || self
+                        .streams
+                        .iter()
+                        .any(|s| s.handle == *handle && s.transport.buffers());
 
-                if held && let Some(ready) = self.probe(*handle, wait, answer)? {
+                if queued && let Some(ready) = self.probe(*handle, wait, answer)? {
                     return Ok(ready);
                 }
             }
@@ -156,6 +157,7 @@ impl NetHostStd {
             let left = wait.deadline.map(|deadline| deadline.saturating_sub(now));
             let timeout = left.map(|left| left.min(WAIT_MAX_POLL));
 
+            self.watch(&shared, handles)?;
             self.register(&shared.poller, handles)?;
             events.clear();
             let polled = shared.poller.wait(&mut events, timeout);
@@ -169,12 +171,16 @@ impl NetHostStd {
                 Ok(_) => released.map_err(NetError::failed)?,
             }
 
-            let mut keys: Vec<_> = events.iter().map(|event| event.key).collect();
-            keys.sort_unstable();
+            let mut woken = false;
 
-            for key in keys {
-                if let Some(handle) = handles.get(key)
-                    && let Some(ready) = self.probe(*handle, wait, answer)?
+            for event in events.iter() {
+                let handle = Handle(event.key as u32);
+                woken = true;
+
+                if let Some(datagram) = self.datagrams.iter_mut().find(|d| d.handle == handle) {
+                    datagram.armed = false;
+                } else if handles.contains(&handle)
+                    && let Some(ready) = self.probe(handle, wait, answer)?
                 {
                     return Ok(ready);
                 }
@@ -184,7 +190,7 @@ impl NetHostStd {
                 .deadline
                 .is_some_and(|deadline| io_time_std::now() >= deadline);
 
-            if late {
+            if late && !woken {
                 trace!("wait ended by its deadline");
                 return Ok(Ready::Deadline);
             }
@@ -206,13 +212,8 @@ impl NetHostStd {
         if let Some(i) = self.datagrams.iter().position(|d| d.handle == handle) {
             loop {
                 let spare = answer.spare(handle)?;
-                let socket = &self.datagrams[i].socket;
-                socket.set_nonblocking(true).map_err(NetError::failed)?;
-                let received = socket.recv_from(spare);
-                let restored = socket.set_nonblocking(false);
-                restored.map_err(NetError::failed)?;
 
-                match received {
+                match self.datagrams[i].socket.recv_from(spare) {
                     Ok((n, from)) if wait.filter.matches(from, &spare[..n]) => {
                         return Ok(Some(Ready::Datagram(handle, from, n)));
                     }
@@ -233,14 +234,55 @@ impl NetHostStd {
         }
     }
 
+    /// Keeps the datagram sockets of `handles` in the poller, armed for
+    /// readability, and takes out the ones no longer watched.
+    fn watch(&mut self, shared: &Arc<NetShared>, handles: &[Handle]) -> Result<(), NetError> {
+        for datagram in &mut self.datagrams {
+            if !handles.contains(&datagram.handle) {
+                datagram.unwatch().map_err(NetError::failed)?;
+            } else if !datagram.armed {
+                datagram.arm(shared, false).map_err(NetError::failed)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Waits for the datagram socket at `i` to take a send, for `left` at
+    /// most.
+    pub(crate) fn writable(&mut self, i: usize, left: Option<Duration>) -> Result<(), NetError> {
+        let shared = self.shared().map_err(NetError::failed)?;
+        let mut events = Events::with_capacity(NonZeroUsize::MIN);
+
+        self.datagrams[i]
+            .arm(&shared, true)
+            .map_err(NetError::failed)?;
+
+        match shared.poller.wait(&mut events, left) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(NetError::failed(err)),
+            Ok(_) => {}
+        }
+
+        for event in events.iter() {
+            let handle = Handle(event.key as u32);
+
+            if let Some(datagram) = self.datagrams.iter_mut().find(|d| d.handle == handle) {
+                datagram.armed = false;
+            }
+        }
+
+        Ok(())
+    }
+
     fn register(&self, poller: &Poller, handles: &[Handle]) -> Result<(), NetError> {
-        for (key, handle) in handles.iter().enumerate() {
-            let Some(raw) = self.raw(*handle) else {
+        for (i, handle) in handles.iter().enumerate() {
+            let Some(socket) = self.stream_socket(*handle) else {
                 continue;
             };
 
-            if let Err(err) = poll_add(poller, raw, key) {
-                let _ = self.release(poller, &handles[..key]);
+            if let Err(err) = poll_add(poller, socket, handle.0 as usize) {
+                let _ = self.release(poller, &handles[..i]);
                 return Err(NetError::failed(err));
             }
         }
@@ -252,8 +294,8 @@ impl NetHostStd {
         let mut result = Ok(());
 
         for handle in handles {
-            if let Some(raw) = self.raw(*handle)
-                && let Err(err) = poll_delete(poller, raw)
+            if let Some(socket) = self.stream_socket(*handle)
+                && let Err(err) = poll_delete(poller, RawRef::Stream(socket))
             {
                 result = Err(err);
             }
@@ -262,16 +304,52 @@ impl NetHostStd {
         result
     }
 
-    fn raw(&self, handle: Handle) -> Option<RawRef<'_>> {
-        if let Some(datagram) = self.datagrams.iter().find(|d| d.handle == handle) {
-            return Some(RawRef::Udp(&datagram.socket));
+    fn stream_socket(&self, handle: Handle) -> Option<&NetRawSocket> {
+        let stream = self.streams.iter().find(|s| s.handle == handle)?;
+        stream.transport.socket().map(|socket| &socket.raw)
+    }
+}
+
+impl NetDatagram {
+    /// Arms the socket for one event, readable or writable, adding it to
+    /// the poller of `shared` the first time.
+    ///
+    /// Events are oneshot: a delivered one leaves the socket unarmed.
+    pub(crate) fn arm(&mut self, shared: &Arc<NetShared>, writable: bool) -> io::Result<()> {
+        let key = self.handle.0 as usize;
+        let interest = if writable {
+            Event::writable(key)
+        } else {
+            Event::readable(key)
+        };
+
+        if self.watch.is_some() {
+            shared.poller.modify(&self.socket, interest)?;
+        } else {
+            // SAFETY: the socket stays registered until `unwatch`, which
+            // its drop runs, so it is never dropped while registered.
+            unsafe { shared.poller.add(&self.socket, interest)? };
+            self.watch = Some(Arc::clone(shared));
         }
 
-        let stream = self.streams.iter().find(|s| s.handle == handle)?;
-        stream
-            .transport
-            .socket()
-            .map(|socket| RawRef::Stream(&socket.raw))
+        self.armed = !writable;
+        Ok(())
+    }
+
+    /// Takes the socket out of the poller, if it is in.
+    pub(crate) fn unwatch(&mut self) -> io::Result<()> {
+        self.armed = false;
+
+        match self.watch.take() {
+            Some(shared) => poll_delete(&shared.poller, RawRef::Udp(&self.socket)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for NetDatagram {
+    fn drop(&mut self) {
+        let _ = self.unwatch();
     }
 }
 
@@ -302,15 +380,14 @@ enum RawRef<'a> {
     Stream(&'a NetRawSocket),
 }
 
-fn poll_add(poller: &Poller, raw: RawRef<'_>, key: usize) -> io::Result<()> {
+fn poll_add(poller: &Poller, socket: &NetRawSocket, key: usize) -> io::Result<()> {
     let event = Event::readable(key);
 
-    match raw {
-        // SAFETY: every socket added is deleted by `release` before the
+    match socket {
+        // SAFETY: every stream added is deleted by `release` before the
         // wait returns, so none is dropped while registered.
-        RawRef::Udp(udp) => unsafe { poller.add(udp, event) },
-        RawRef::Stream(NetRawSocket::Tcp(tcp)) => unsafe { poller.add(tcp, event) },
-        RawRef::Stream(NetRawSocket::Unix(unix)) => unsafe { poller.add(unix, event) },
+        NetRawSocket::Tcp(tcp) => unsafe { poller.add(tcp, event) },
+        NetRawSocket::Unix(unix) => unsafe { poller.add(unix, event) },
     }
 }
 
@@ -333,4 +410,95 @@ fn poll_delete(poller: &Poller, raw: RawRef<'_>) -> io::Result<()> {
 
     // SAFETY: the socket is open, held by the host through this call.
     poller.delete(unsafe { BorrowedSocket::borrow_raw(socket) })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::UdpSocket, time::Duration};
+
+    use polling::Events;
+
+    use super::*;
+
+    fn bound(host: &mut NetHostStd) -> (Handle, SocketAddr) {
+        let bound = host.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        (bound.handle, bound.local)
+    }
+
+    fn registered(host: &NetHostStd, handle: Handle) -> (bool, bool) {
+        let d = host.datagrams.iter().find(|d| d.handle == handle).unwrap();
+        (d.watch.is_some(), d.armed)
+    }
+
+    fn ready(shared: &NetShared) -> Vec<usize> {
+        let mut events = Events::new();
+        let wait = Some(Duration::from_secs(5));
+        shared.poller.wait(&mut events, wait).unwrap();
+        events.iter().map(|event| event.key).collect()
+    }
+
+    #[test]
+    fn a_socket_watched_then_unwatched_then_watched_again_is_polled() {
+        let mut host = NetHostStd::new(Arc::new(Default::default()));
+        let shared = host.shared().unwrap();
+        let (a, local_a) = bound(&mut host);
+        let (b, _) = bound(&mut host);
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        host.watch(&shared, &[a]).unwrap();
+        assert_eq!(registered(&host, a), (true, true));
+        assert_eq!(registered(&host, b), (false, false));
+
+        host.watch(&shared, &[b]).unwrap();
+        assert_eq!(registered(&host, a), (false, false));
+        assert_eq!(registered(&host, b), (true, true));
+
+        peer.send_to(b"hi", local_a).unwrap();
+        host.watch(&shared, &[a, b]).unwrap();
+        assert_eq!(registered(&host, a), (true, true));
+        assert_eq!(ready(&shared), [a.0 as usize]);
+
+        let datagram = host.datagrams.iter_mut().find(|d| d.handle == a).unwrap();
+        datagram.armed = false;
+        host.watch(&shared, &[a]).unwrap();
+        assert_eq!(ready(&shared), [a.0 as usize]);
+    }
+
+    #[test]
+    fn a_closed_socket_leaves_the_poller() {
+        let mut host = NetHostStd::new(Arc::new(Default::default()));
+        let shared = host.shared().unwrap();
+        let (a, _) = bound(&mut host);
+        let (b, local_b) = bound(&mut host);
+
+        host.watch(&shared, &[a, b]).unwrap();
+        assert_eq!(Arc::strong_count(&shared), 4);
+
+        host.close(a).unwrap();
+        assert_eq!(Arc::strong_count(&shared), 3);
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.send_to(b"hi", local_b).unwrap();
+        assert_eq!(ready(&shared), [b.0 as usize]);
+
+        drop(host);
+        assert_eq!(Arc::strong_count(&shared), 1);
+    }
+
+    #[test]
+    fn a_wait_for_writability_leaves_the_socket_to_arm_again() {
+        let mut host = NetHostStd::new(Arc::new(Default::default()));
+        let shared = host.shared().unwrap();
+        let (a, local_a) = bound(&mut host);
+
+        host.writable(0, Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(registered(&host, a), (true, false));
+
+        host.watch(&shared, &[a]).unwrap();
+        assert_eq!(registered(&host, a), (true, true));
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.send_to(b"hi", local_a).unwrap();
+        assert_eq!(ready(&shared), [a.0 as usize]);
+    }
 }
