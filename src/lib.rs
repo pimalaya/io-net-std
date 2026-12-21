@@ -31,7 +31,8 @@
 //! configuration it was built from. The view holds the settings of each
 //! [`NetProfile`]: its TLS ([`tls::Tls`]), its proxy ([`proxy::NetProxy`])
 //! and its deadlines; [`NetHostStd::profile_add`] adds one to a host already
-//! built.
+//! built. [`NetHostStd::datagram_buffers`] sizes the buffers of the datagram
+//! sockets.
 //!
 //! ## Coroutines decide, the host executes
 //!
@@ -135,6 +136,8 @@ pub struct NetHostStd {
     datagrams: Vec<NetDatagram>,
     shared: Option<Arc<NetShared>>,
     next: u32,
+    datagram_recv_buffer: Option<usize>,
+    datagram_send_buffer: Option<usize>,
 }
 
 impl NetHostStd {
@@ -165,6 +168,8 @@ impl NetHostStd {
             datagrams: Vec::new(),
             shared: None,
             next: 0,
+            datagram_recv_buffer: None,
+            datagram_send_buffer: None,
         }
     }
 
@@ -193,6 +198,18 @@ impl NetHostStd {
             .insert(profile, settings);
 
         Ok(())
+    }
+
+    /// Sizes the buffers of the datagram sockets [`NetHostStd::bind`] opens
+    /// from now on, in bytes (`SO_RCVBUF`, `SO_SNDBUF`), `None` keeping the
+    /// system's.
+    ///
+    /// The system may cap a size (Linux: `net.core.rmem_max` and
+    /// `wmem_max`), so a size asked is a request. One it refuses fails the
+    /// bind. Sockets already bound are left as they are.
+    pub fn datagram_buffers(&mut self, recv: Option<usize>, send: Option<usize>) {
+        self.datagram_recv_buffer = recv;
+        self.datagram_send_buffer = send;
     }
 
     /// Reads into `spare`, deciphering when the stream is secured.

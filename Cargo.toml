@@ -49,6 +49,7 @@ polling = { version = "3", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["logging", "std", "tls12"], optional = true }
 rustls-platform-verifier = { version = "0.7", default-features = false, optional = true }
 secrecy = { version = "0.10", default-features = false }
+socket2 = { version = "0.6", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1"

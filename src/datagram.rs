@@ -15,18 +15,33 @@ use std::{
 use io_free::buffer::Handle;
 use io_net::{NetError, connect::NetProfile, datagram::NetBindData};
 use log::{debug, trace};
+use socket2::SockRef;
 
 use crate::{NetHostStd, wait::NetShared};
 
 impl NetHostStd {
     /// Binds a UDP socket on `local`, giving its handle and the address
     /// bound (the port the system picked for port 0).
+    ///
+    /// The socket takes the buffer sizes of [`NetHostStd::datagram_buffers`],
+    /// if set.
     pub fn bind(&mut self, local: SocketAddr) -> Result<NetBindData, NetError> {
         debug!("bind datagram socket");
         trace!("local: {local}");
 
         let socket = UdpSocket::bind(local).map_err(NetError::failed)?;
         socket.set_nonblocking(true).map_err(NetError::failed)?;
+
+        let raw = SockRef::from(&socket);
+
+        if let Some(size) = self.datagram_recv_buffer {
+            raw.set_recv_buffer_size(size).map_err(NetError::failed)?;
+        }
+
+        if let Some(size) = self.datagram_send_buffer {
+            raw.set_send_buffer_size(size).map_err(NetError::failed)?;
+        }
+
         let local = socket.local_addr().map_err(NetError::failed)?;
         let handle = self.handle();
 
@@ -100,4 +115,35 @@ pub(crate) struct NetDatagram {
     pub(crate) socket: UdpSocket,
     pub(crate) watch: Option<Arc<NetShared>>,
     pub(crate) armed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::view::NetView;
+
+    use super::*;
+
+    fn buffers(sizes: Option<(usize, usize)>) -> (usize, usize) {
+        let mut host = NetHostStd::new(Arc::new(NetView::default()));
+
+        if let Some((recv, send)) = sizes {
+            host.datagram_buffers(Some(recv), Some(send));
+        }
+
+        host.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let raw = SockRef::from(&host.datagrams[0].socket);
+        (
+            raw.recv_buffer_size().unwrap(),
+            raw.send_buffer_size().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_socket_takes_the_buffer_sizes_of_the_host() {
+        let (recv, send) = buffers(None);
+        let (own_recv, own_send) = buffers(Some((4096, 8192)));
+
+        assert!((4096..recv).contains(&own_recv), "{own_recv} of {recv}");
+        assert!((8192..send).contains(&own_send), "{own_send} of {send}");
+    }
 }

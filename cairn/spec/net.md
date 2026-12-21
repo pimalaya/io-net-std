@@ -243,6 +243,15 @@ The view's `NetView::tls_accept` SHALL give the host the certificate chain and k
 - WHEN a coroutine sends a datagram
 - THEN the send waits for writability on the poller and answers `TimedOut` after 100 ms if the buffer stays full, else sends the datagram whole
 
+### Requirement: Datagram buffer sizes
+
+The host MAY be told the buffer sizes of every datagram socket it binds: `NetHostStd::datagram_buffers(recv, send)`, in bytes, both `None` by default, keeping the system's sizes. The setting lives on the host, next to `profile_add`, not on `NetView`. `bind` SHALL set each size the host holds on the socket (`SO_RCVBUF`, `SO_SNDBUF`, through the `socket2` crate) before answering, and SHALL fail with `NetError::Failed` when the system refuses one, the socket dropped. The system decides what it keeps: Linux caps a size at `net.core.rmem_max` or `net.core.wmem_max` without failing and doubles it for its bookkeeping, so a size asked is a request, not a guarantee. Streams keep the system's buffers, which TCP tunes itself.
+
+#### Scenario: Small buffers asked
+- GIVEN a host told a receive buffer of 4096 bytes and a send buffer of 8192
+- WHEN the host binds a socket
+- THEN the socket's buffers are at least those sizes and smaller than the system's defaults
+
 ### Requirement: A wait on a poller
 
 `NetHostStd::wait` SHALL answer `NetWait` on a poller (the `polling` crate: epoll, kqueue, IOCP or poll), watching the datagram sockets and streams (plain, TLS, Unix-domain) of the wait for readability. It SHALL answer, in this order of priority, `NetWoken::Notified` when a notification is pending, else the first datagram or the stream bytes ready on a handle (`NetAnswer::received`, one datagram whole with its peer, or `NetAnswer::streamed`, each with the clock), else `NetWoken::Deadline` once the deadline has passed. The deadline and every `now` answered SHALL be on io-time-std's `now()`, the process-wide clock `TimeNow` answers (see the io-time-std spec), so a coroutine mixing both sees one clock. A datagram not matching the wait's `NetFilter` SHALL be dropped, the filter being plain data the host applies, and the wait SHALL go on for the time left. A datagram SHALL be read whole and alone: one per wait, the next left in the socket, so two waits in a row lose none. A stream read by a wait SHALL answer as a read does (zero bytes at its end).

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added `NetHostStd::datagram_buffers`, the receive and send buffer sizes in bytes of each datagram socket `bind` opens from then on (`SO_RCVBUF`, `SO_SNDBUF`), `None` keeping the system's. A size the system refuses fails the bind; one it caps (Linux: `net.core.rmem_max`, `wmem_max`) is kept capped. The setting sits on the host, next to `profile_add`, so `NetView` is unchanged. The crate now depends on `socket2`.
+
 - Added the answer to io-net's `NetWait`, previously refused as `Unsupported`: `NetHostStd::wait` watches the datagram sockets and streams (plain, TLS, Unix-domain) of a wait on a poller (the `polling` crate) against its deadline, and ends at the first datagram (whole, from its peer), the first stream bytes, a notification or the deadline. Datagrams a wait's `NetFilter` refuses are dropped, and plaintext a TLS session already decrypted ends the wait at once.
 
   `NetHostStd::notifier` gives a cloneable `Send + Sync` `wait::NetNotifier` whose `notify` ends the pending wait, or the next one, with `NetWoken::Notified`. Deadlines and each wake's clock are io-time-std's `now()`, the one process-wide clock, so the net and time hosts agree: the crate now depends on io-time-std and `polling`.
