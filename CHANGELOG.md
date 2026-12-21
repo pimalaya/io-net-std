@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A connection that fails names what it tried to reach, one level above its cause, in the words of pimalaya-stream 0.4: `connect HOST:PORT`, or `connect socks5 proxy HOST:PORT` and `connect http proxy HOST:PORT` when the proxy is the one down. The level is the new `connect::NetConnectError`, inside an `io::Error` of the cause's kind, so the kind reads as before. A connect timeout stays `NetError::TimedOut`, its address logged at debug.
+
+- A proxy refusing the target reads `socks5 handshake to HOST:PORT` or `http connect to HOST:PORT`, where it read `SOCKS5 handshake to HOST:PORT failed` and `HTTP proxy tunnel to HOST:PORT failed`.
+
 - Datagram sockets are non-blocking for their whole life and stay registered in the host's poller while waits name them, re-armed only after an event, so a datagram waiting in a queue costs one syscall instead of about ten (queued datagrams on loopback: 335000 to 575000 per second). A wait tries the datagram sockets it names before polling. `send_to` on a full send buffer waits for writability on the poller, for the write timeout at most, then answers `TimedOut`.
 
 - The host no longer removes a stream's read buffer when it answers its close: the pump forgets it as it hands the close out (io-free's `App::close` is gone).

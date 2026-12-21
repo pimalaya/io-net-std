@@ -42,7 +42,7 @@ Through a SOCKS5 proxy, `net_connect` SHALL open the proxy's TCP endpoint with t
 #### Scenario: A proxy refusing every method
 - GIVEN a SOCKS5 proxy accepting no offered method
 - WHEN a session connects through it
-- THEN the stream to the proxy is closed and the connect fails with `SOCKS5 handshake to imap.example.org:143 failed`
+- THEN the stream to the proxy is closed and the connect fails with `socks5 handshake to imap.example.org:143`
 
 ### Requirement: An HTTP CONNECT tunnel
 
@@ -61,7 +61,7 @@ Through an HTTP proxy, `net_connect` SHALL open the proxy's TCP endpoint with th
 #### Scenario: A tunnel refused
 - GIVEN an HTTP proxy answering `407`
 - WHEN a session connects to `imap.example.org:143` through it
-- THEN the stream to the proxy is closed and the connect fails with `HTTP proxy tunnel to imap.example.org:143 failed: HTTP CONNECT failed: proxy refused the tunnel with status 407`
+- THEN the stream to the proxy is closed and the connect fails with `http connect to imap.example.org:143: HTTP CONNECT failed: proxy refused the tunnel with status 407`
 
 ### Requirement: The system's proxy
 
@@ -124,4 +124,4 @@ An error about a proxy URL SHALL show its scheme, host and port only, never its 
 
 ### Requirement: Errors
 
-The proxy failures SHALL be `proxy::NetProxyError`, a type of this crate written by hand, one variant per cause, the error it wraps as its `source`, reaching a session inside `NetError::Failed`. A message shown in this spec is its own followed by those of its sources, each after a colon.
+The proxy failures SHALL be `proxy::NetProxyError`, a type of this crate written by hand, one variant per cause, the error it wraps as its `source`, reaching a session inside `NetError::Failed`. A proxy that cannot be reached is a `connect::NetConnectError` naming it instead (see net, "A failed connect names its peer"). A message shown in this spec is its own followed by those of its sources, each after a colon.

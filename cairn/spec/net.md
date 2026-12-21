@@ -48,10 +48,32 @@ io-net-std SHALL be the base of the net hosts of other runtimes (io-net-tokio, i
 - The ALPN list of each handshake is the one its request names, under Rustls and Native TLS alike.
 - A timeout passing answers `NetError::TimedOut`; every other failure keeps its source chain inside `NetError::Failed`.
 
+- A TCP connect failing SHALL name what it was opened to (see "A failed connect names its peer").
+
 #### Scenario: An upgrade verifying the name it asks
 - GIVEN two plain streams opened to `127.0.0.1`, a server there holding a certificate for `localhost` alone
 - WHEN one is upgraded asking `localhost` and the other asking `example.org`
 - THEN the first handshake succeeds and the second fails
+
+### Requirement: A failed connect names its peer
+
+A TCP connect that fails (refused, unreachable, given up by the system, a name that does not resolve) SHALL answer `NetError::Failed` over an `io::Error` of the kind of its cause, holding a `connect::NetConnectError`: `connect HOST:PORT` for the endpoint, `connect socks5 proxy HOST:PORT` or `connect http proxy HOST:PORT` for a proxy, its source the cause. These are the words of pimalaya-stream 0.4.1. The peer SHALL be one level of the chain. The host is the one asked, an IPv6 literal without its brackets, and no credentials SHALL be held or shown. The host names the endpoint, `NetConnectError::target` building the answer for the hosts of other runtimes too; `net_connect` puts the proxy in its place, or above the answer of a host that names nothing.
+
+The connect timeout passing SHALL stay `NetError::TimedOut`, which holds no source and so names no peer; the host SHALL log the address at debug. A failed TLS handshake and a failed Unix-domain connect SHALL name no address.
+
+#### Scenario: A refused connection
+- GIVEN a port of `127.0.0.1` nobody listens on
+- WHEN a session connects to it, plain or over implicit TLS
+- THEN the sources of the error read `connect 127.0.0.1:PORT`, then `Connection refused (os error 111)`, and the first is an `io::Error` of kind `ConnectionRefused`
+
+#### Scenario: A proxy that is down
+- GIVEN a profile through a SOCKS5 proxy with credentials, on a port of `127.0.0.1` nobody listens on
+- WHEN a session connects to `mail.test`
+- THEN the sources of the error read `connect socks5 proxy 127.0.0.1:PORT`, then `Connection refused (os error 111)`, and neither the messages nor the `Debug` of the error show the credentials
+
+#### Scenario: A name that does not resolve
+- WHEN a session connects to a host the resolver refuses
+- THEN the sources of the error read `connect HOST:PORT`, then the resolver's error
 
 ### Requirement: One answer per network request
 

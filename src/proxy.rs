@@ -124,11 +124,11 @@ impl fmt::Display for NetProxyError {
             Self::Socks5Target(_) => f.write_str("Invalid SOCKS5 target"),
             Self::Socks5Credentials(_) => f.write_str("Invalid SOCKS5 credentials"),
             Self::Socks5Handshake { host, port, .. } => {
-                write!(f, "SOCKS5 handshake to {host}:{port} failed")
+                write!(f, "socks5 handshake to {host}:{port}")
             }
             Self::HttpCredentials(_) => f.write_str("Invalid HTTP proxy credentials"),
             Self::HttpHandshake { host, port, .. } => {
-                write!(f, "HTTP proxy tunnel to {host}:{port} failed")
+                write!(f, "http connect to {host}:{port}")
             }
         }
     }
@@ -303,6 +303,18 @@ pub struct NetProxyCredentials {
     pub pass: SecretString,
 }
 
+/// `host` without the brackets of an IPv6 literal.
+pub(crate) fn host_unbracketed(host: &str) -> &str {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'));
+
+    match literal {
+        Some(ip) if ip.parse::<Ipv6Addr>().is_ok() => ip,
+        _ => host,
+    }
+}
+
 /// Whether a connection to `host` bypasses the environment's proxy.
 ///
 /// An IPv6 literal is taken without its brackets. Loopback targets always
@@ -311,15 +323,7 @@ pub struct NetProxyCredentials {
 /// list, bypasses `host` when it matches it exactly or as a domain suffix,
 /// case and surrounding dots aside, and `*` bypasses every host.
 pub fn net_proxy_bypass(host: &str, no_proxy: Option<&str>) -> bool {
-    let literal = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'));
-
-    let host = match literal {
-        Some(ip) if ip.parse::<Ipv6Addr>().is_ok() => ip,
-        _ => host,
-    };
-
+    let host = host_unbracketed(host);
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
 
     if host == "localhost" || host.ends_with(".localhost") || host == "127.0.0.1" || host == "::1" {

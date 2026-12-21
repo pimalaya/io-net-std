@@ -4,7 +4,7 @@
 //! [`NetView`] says: it decides the route, then asks a plain host to open
 //! the streams. Runtime-free, so every net module runs it as its front.
 
-use std::{io, sync::Arc};
+use std::{error::Error, fmt, io, sync::Arc};
 
 use io_env::{EnvAsk, EnvGet, EnvGetError};
 use io_free::{buffer::Handle, io::Io, vocab::Yields};
@@ -26,7 +26,7 @@ use io_socks::{
 use log::{debug, trace};
 
 use crate::{
-    proxy::{NetProxy, NetProxyError, NetProxyServer, net_proxy_bypass},
+    proxy::{NetProxy, NetProxyError, NetProxyServer, host_unbracketed, net_proxy_bypass},
     view::NetView,
 };
 
@@ -37,6 +37,98 @@ const NET_PROXY_VARS: [&str; 4] = ["all_proxy", "ALL_PROXY", "https_proxy", "HTT
 /// The variables naming the hosts the system's proxy is bypassed for.
 const NET_NO_PROXY_VARS: [&str; 2] = ["no_proxy", "NO_PROXY"];
 
+/// Why a connection could not be opened, naming what was to be reached.
+///
+/// Shown in the words of pimalaya-stream 0.4, its cause as its source. It
+/// holds no credentials.
+#[derive(Clone, Debug)]
+pub struct NetConnectError {
+    /// What the connection was opened to.
+    pub peer: NetConnectPeer,
+    /// The host, an IPv6 literal without its brackets.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+    /// Why.
+    pub source: Arc<dyn Error + Send + Sync>,
+}
+
+/// What a connection is opened to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetConnectPeer {
+    /// The endpoint itself.
+    Target,
+    /// A SOCKS5 proxy.
+    Socks5Proxy,
+    /// An HTTP `CONNECT` proxy.
+    HttpProxy,
+}
+
+impl NetConnectError {
+    /// The answer of a host that could not connect to `host:port`.
+    ///
+    /// The source of the answer is an [`io::Error`] of the kind of `err`,
+    /// holding this error.
+    pub fn target(host: &str, port: u16, err: io::Error) -> NetError {
+        let kind = err.kind();
+
+        let err = Self {
+            peer: NetConnectPeer::Target,
+            host: host_unbracketed(host).to_owned(),
+            port,
+            source: Arc::new(err),
+        };
+
+        NetError::failed(io::Error::new(kind, err))
+    }
+
+    /// The answer `err` to opening the proxy `server`, naming the proxy in
+    /// place of the target a host named, its kind kept.
+    ///
+    /// A timeout and an interruption stay as they came.
+    fn proxy(peer: NetConnectPeer, server: &NetProxyServer, err: NetError) -> NetError {
+        let NetError::Failed(err) = err else {
+            return err;
+        };
+
+        let io = err.downcast_ref::<io::Error>();
+        let kind = io.map(io::Error::kind);
+        let named = io.and_then(io::Error::get_ref);
+        let named = named.and_then(|err| err.downcast_ref::<Self>());
+        let source = named.map(|named| named.source.clone());
+
+        let err = Self {
+            peer,
+            host: host_unbracketed(&server.host).to_owned(),
+            port: server.port,
+            source: source.unwrap_or(err),
+        };
+
+        match kind {
+            Some(kind) => NetError::failed(io::Error::new(kind, err)),
+            None => NetError::failed(err),
+        }
+    }
+}
+
+impl fmt::Display for NetConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { host, port, .. } = self;
+
+        match self.peer {
+            NetConnectPeer::Target => write!(f, "connect {host}:{port}"),
+            NetConnectPeer::Socks5Proxy => write!(f, "connect socks5 proxy {host}:{port}"),
+            NetConnectPeer::HttpProxy => write!(f, "connect http proxy {host}:{port}"),
+        }
+    }
+}
+
+impl Error for NetConnectError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&*self.source)
+    }
+}
+
 /// Opens a connection to `to` as `view` says, its handle positioned at the
 /// target's first byte.
 ///
@@ -44,7 +136,8 @@ const NET_NO_PROXY_VARS: [&str; 2] = ["no_proxy", "NO_PROXY"];
 /// itself. Through a SOCKS5 or an HTTP `CONNECT` proxy, it opens the proxy,
 /// runs the handshake, then upgrades an implicit TLS endpoint to TLS with
 /// its ALPN, verified against the target's name; any failure closes the
-/// proxy's stream. A profile the view lacks fails before anything is
+/// proxy's stream. A proxy that cannot be reached is named as such
+/// ([`NetConnectError`]). A profile the view lacks fails before anything is
 /// asked.
 ///
 /// Bounded by [`NetOpenIo`], never by `NetConnect`: the coroutine fronting
@@ -128,7 +221,9 @@ where
         port: server.port,
     };
 
-    let handle = io.open(proxy, to.profile).await?;
+    let handle = io.open(proxy, to.profile).await;
+    let handle =
+        handle.map_err(|err| NetConnectError::proxy(NetConnectPeer::Socks5Proxy, server, err))?;
     let tunnel = socks5_connect(io, handle, &target, credentials.as_ref()).await;
 
     if let Err(err) = tunnel {
@@ -136,7 +231,10 @@ where
 
         return Err(match err {
             Socks5ConnectError::Net(err @ (NetError::TimedOut | NetError::Interrupted)) => err,
-            source => NetError::failed(NetProxyError::Socks5Handshake { host, port, source }),
+            source => {
+                let host = host_unbracketed(&host).to_owned();
+                NetError::failed(NetProxyError::Socks5Handshake { host, port, source })
+            }
         });
     }
 
@@ -179,7 +277,9 @@ where
         port: server.port,
     };
 
-    let handle = io.open(proxy, to.profile).await?;
+    let handle = io.open(proxy, to.profile).await;
+    let handle =
+        handle.map_err(|err| NetConnectError::proxy(NetConnectPeer::HttpProxy, server, err))?;
     let tunnel = http11_connect(io, handle, &host, port, credentials.as_ref()).await;
 
     if let Err(err) = tunnel {
@@ -187,7 +287,10 @@ where
 
         return Err(match err {
             Http11ConnectError::Net(err @ (NetError::TimedOut | NetError::Interrupted)) => err,
-            source => NetError::failed(NetProxyError::HttpHandshake { host, port, source }),
+            source => {
+                let host = host_unbracketed(&host).to_owned();
+                NetError::failed(NetProxyError::HttpHandshake { host, port, source })
+            }
         });
     }
 
@@ -296,7 +399,7 @@ mod tests {
     use secrecy::SecretString;
 
     use crate::{
-        connect::net_connect,
+        connect::{NetConnectError, NetConnectPeer, net_connect},
         proxy::{NetProxy, NetProxyCredentials, NetProxyError, NetProxyServer},
         view::{NetProfileView, NetView},
     };
@@ -543,6 +646,44 @@ mod tests {
         (answers.seen, answers.asked, err)
     }
 
+    /// A host naming no address, as one of another runtime may, still has
+    /// its failure to reach a proxy named, its error the cause.
+    #[test]
+    fn a_proxy_is_named_whatever_the_host_answers() {
+        let NetProxy::Http(server) = http(Some(alice())) else {
+            unreachable!()
+        };
+
+        let err = NetConnectError::proxy(
+            NetConnectPeer::HttpProxy,
+            &server,
+            NetError::failed(EnvGetError::NotUnicode),
+        );
+
+        assert_eq!(
+            chain(&err),
+            format!(
+                "Network request failed: connect http proxy proxy.test:3128: {}",
+                EnvGetError::NotUnicode,
+            ),
+        );
+    }
+
+    /// A deadline passing and an interruption reach the caller as they came.
+    #[test]
+    fn a_proxy_timing_out_stays_a_timeout() {
+        let NetProxy::Socks5(server) = socks5(None) else {
+            unreachable!()
+        };
+
+        let peer = NetConnectPeer::Socks5Proxy;
+        let timed_out = NetConnectError::proxy(peer, &server, NetError::TimedOut);
+        assert!(matches!(timed_out, NetError::TimedOut));
+
+        let interrupted = NetConnectError::proxy(peer, &server, NetError::Interrupted);
+        assert!(matches!(interrupted, NetError::Interrupted));
+    }
+
     #[test]
     fn without_proxy_the_endpoint_itself_is_opened() {
         let env = vec![("ALL_PROXY", "socks5://proxy.test")];
@@ -620,7 +761,7 @@ mod tests {
         assert_eq!(answers.seen.last().unwrap(), "close 1");
         assert_eq!(
             chain(&err),
-            "Network request failed: SOCKS5 handshake to imap.example.org:143 failed: \
+            "Network request failed: socks5 handshake to imap.example.org:143: \
              SOCKS5 connect failed: proxy rejected all offered authentication methods",
         );
     }
@@ -718,7 +859,7 @@ mod tests {
         assert_eq!(answers.seen.last().unwrap(), "close 1");
         assert_eq!(
             chain(&err),
-            "Network request failed: HTTP proxy tunnel to imap.example.org:143 failed: \
+            "Network request failed: http connect to imap.example.org:143: \
              HTTP CONNECT failed: proxy refused the tunnel with status 407",
         );
     }
