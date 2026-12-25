@@ -378,7 +378,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 [[package]]
 name = "io-env"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-env?branch=master#c897d2d41dfcccd1bfeb8dfd5e7f7f488281d88d"
+source = "git+https://github.com/pimalaya/io-env?branch=master#89ceaa031558a14da2c2226d8c41995983e1a51e"
 dependencies = [
  "io-free",
 ]
@@ -386,12 +386,12 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#219b3ac94fdc71cf74141141a7df852e742505d6"
+source = "git+https://github.com/pimalaya/io-free?branch=master#1d9f95f58ca6794785e0e0cbd3f7a885db403be5"
 
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#e5c8c4b2f2cc9f3c6acbab84ef9196a80c0dd30e"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#dc189e8d636ff1cda6570cb0da4f0b8db8eb224e"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -404,7 +404,7 @@ dependencies = [
 [[package]]
 name = "io-net"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-net?branch=master#7bfcac217ba2ddf96f190b995a6935c42bb0e587"
+source = "git+https://github.com/pimalaya/io-net?branch=master#bf68dae7a010327039eb2e5775cdb9aadcd791a9"
 dependencies = [
  "io-free",
 ]
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "io-socks"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-socks?branch=master#98819fafb5fd72abc26d23e250cc3a3536fcc84d"
+source = "git+https://github.com/pimalaya/io-socks?branch=master#bae377d17731f213a56805cc1f420c8911eae4e5"
 dependencies = [
  "io-free",
  "io-net",
@@ -446,7 +446,7 @@ dependencies = [
 [[package]]
 name = "io-time"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-time?branch=master#ad30e3671b2cac869c5e5246cc66450e5eaa0f24"
+source = "git+https://github.com/pimalaya/io-time?branch=master#d1a98e32938edd9b2d24ba7782874e5c2f6fa124"
 dependencies = [
  "io-free",
 ]
