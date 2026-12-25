@@ -124,4 +124,4 @@ An error about a proxy URL SHALL show its scheme, host and port only, never its 
 
 ### Requirement: Errors
 
-The proxy failures SHALL be `proxy::NetProxyError`, a type of this crate written by hand, one variant per cause, the error it wraps as its `source`, reaching a session inside `NetError::Failed`. A proxy that cannot be reached is a `connect::NetConnectError` naming it instead (see net, "A failed connect names its peer"). A message shown in this spec is its own followed by those of its sources, each after a colon.
+The proxy failures SHALL be `proxy::NetProxyError`, a type of this crate written by hand, one variant per cause, the error it wraps as its `source`, held as `Arc<dyn Error + Send + Sync>` so that no type of io-http nor io-socks shows in the API, reaching a session inside `NetError::Failed`. A proxy that cannot be reached is a `connect::NetConnectError` naming it instead (see net, "A failed connect names its peer"). A message shown in this spec is its own followed by those of its sources, each after a colon.

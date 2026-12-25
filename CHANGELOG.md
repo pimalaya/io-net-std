@@ -32,3 +32,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Datagram sockets are non-blocking for their whole life and stay registered in the host's poller while waits name them, re-armed only after an event, so a datagram waiting in a queue costs one syscall instead of about ten (queued datagrams on loopback: 335000 to 575000 per second). A wait tries the datagram sockets it names before polling. `send_to` on a full send buffer waits for writability on the poller, for the write timeout at most, then answers `TimedOut`.
 
 - The host no longer removes a stream's read buffer when it answers its close: the pump forgets it as it hands the close out (io-free's `App::close` is gone).
+
+- Changed the causes `proxy::NetProxyError` wraps to `Arc<dyn Error + Send + Sync>`, so a release of io-http or io-socks is not one of this crate: `source` still gives them, `downcast_ref` still tells their type.

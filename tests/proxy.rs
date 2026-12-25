@@ -211,8 +211,8 @@ fn wrong_credentials_are_rejected() {
     };
 
     let refused = matches!(
-        source,
-        Socks5ConnectError::AuthRejected | Socks5ConnectError::Reply(_)
+        source.downcast_ref::<Socks5ConnectError>(),
+        Some(Socks5ConnectError::AuthRejected | Socks5ConnectError::Reply(_))
     );
 
     assert!(refused, "{source:?}");
@@ -259,7 +259,10 @@ fn wrong_http_credentials_are_rejected() {
     };
 
     assert!(
-        matches!(source, Http11ConnectError::Refused(407)),
+        matches!(
+            source.downcast_ref::<Http11ConnectError>(),
+            Some(Http11ConnectError::Refused(407))
+        ),
         "{source:?}"
     );
 }

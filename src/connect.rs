@@ -199,13 +199,14 @@ where
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'));
     let target = Socks5Address::new(literal.unwrap_or(&host), port);
-    let target = target.map_err(|err| NetError::failed(NetProxyError::Socks5Target(err)))?;
+    let target =
+        target.map_err(|err| NetError::failed(NetProxyError::Socks5Target(Arc::new(err))))?;
 
     let credentials = match &server.credentials {
         None => None,
         Some(credentials) => {
             let credentials = Socks5Credentials::new(&credentials.user, credentials.pass.clone());
-            let err = |err| NetError::failed(NetProxyError::Socks5Credentials(err));
+            let err = |err| NetError::failed(NetProxyError::Socks5Credentials(Arc::new(err)));
             Some(credentials.map_err(err)?)
         }
     };
@@ -233,6 +234,7 @@ where
             Socks5ConnectError::Net(err @ (NetError::TimedOut | NetError::Interrupted)) => err,
             source => {
                 let host = host_unbracketed(&host).to_owned();
+                let source = Arc::new(source);
                 NetError::failed(NetProxyError::Socks5Handshake { host, port, source })
             }
         });
@@ -289,6 +291,7 @@ where
             Http11ConnectError::Net(err @ (NetError::TimedOut | NetError::Interrupted)) => err,
             source => {
                 let host = host_unbracketed(&host).to_owned();
+                let source = Arc::new(source);
                 NetError::failed(NetProxyError::HttpHandshake { host, port, source })
             }
         });

@@ -17,11 +17,7 @@ use std::{
     sync::Arc,
 };
 
-use io_http::{rfc7617::basic::HttpAuthBasicError, rfc9112::connect::Http11ConnectError};
-use io_socks::{
-    rfc1928::{address::Socks5AddressError, connect::Socks5ConnectError},
-    rfc1929::{Socks5Credentials, Socks5CredentialsError},
-};
+use io_socks::rfc1929::Socks5Credentials;
 use secrecy::SecretString;
 
 /// Why a proxy could not be parsed, read from the environment or tunnelled
@@ -52,7 +48,7 @@ pub enum NetProxyError {
         /// The proxy URL, as shown.
         location: String,
         /// Why.
-        source: Socks5CredentialsError,
+        source: Arc<dyn Error + Send + Sync>,
     },
     /// The proxy URL's HTTP username holds a colon.
     UrlHttpUser(String),
@@ -66,9 +62,9 @@ pub enum NetProxyError {
         source: Box<NetProxyError>,
     },
     /// The target cannot be carried by a SOCKS5 request.
-    Socks5Target(Socks5AddressError),
+    Socks5Target(Arc<dyn Error + Send + Sync>),
     /// The credentials could never authenticate to SOCKS5.
-    Socks5Credentials(Socks5CredentialsError),
+    Socks5Credentials(Arc<dyn Error + Send + Sync>),
     /// The SOCKS5 handshake failed.
     Socks5Handshake {
         /// The target host.
@@ -76,10 +72,10 @@ pub enum NetProxyError {
         /// The target port.
         port: u16,
         /// Why.
-        source: Socks5ConnectError,
+        source: Arc<dyn Error + Send + Sync>,
     },
     /// The credentials could never authenticate through HTTP Basic.
-    HttpCredentials(Arc<HttpAuthBasicError>),
+    HttpCredentials(Arc<dyn Error + Send + Sync>),
     /// The HTTP `CONNECT` handshake failed.
     HttpHandshake {
         /// The target host.
@@ -87,7 +83,7 @@ pub enum NetProxyError {
         /// The target port.
         port: u16,
         /// Why.
-        source: Http11ConnectError,
+        source: Arc<dyn Error + Send + Sync>,
     },
 }
 
@@ -137,13 +133,13 @@ impl fmt::Display for NetProxyError {
 impl Error for NetProxyError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::UrlSocks5Credentials { source, .. } => Some(source),
+            Self::UrlSocks5Credentials { source, .. } => Some(source.as_ref()),
             Self::Var { source, .. } => Some(source),
-            Self::Socks5Target(err) => Some(err),
-            Self::Socks5Credentials(err) => Some(err),
-            Self::Socks5Handshake { source, .. } => Some(source),
-            Self::HttpCredentials(err) => Some(&**err),
-            Self::HttpHandshake { source, .. } => Some(source),
+            Self::Socks5Target(err) => Some(err.as_ref()),
+            Self::Socks5Credentials(err) => Some(err.as_ref()),
+            Self::Socks5Handshake { source, .. } => Some(source.as_ref()),
+            Self::HttpCredentials(err) => Some(err.as_ref()),
+            Self::HttpHandshake { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -252,7 +248,7 @@ impl NetProxy {
                         Socks5Credentials::new(&credentials.user, credentials.pass.clone());
                     socks5.map_err(|source| NetProxyError::UrlSocks5Credentials {
                         location: location.clone(),
-                        source,
+                        source: Arc::new(source),
                     })?;
                 }
 
